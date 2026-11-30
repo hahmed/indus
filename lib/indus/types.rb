@@ -1572,20 +1572,15 @@ module Indus
         recv = coerce(f, i.block, i, recv, BIG); i.args[1] = recv; t = BIG
       end
       if name == :__isqrt_of && t then i.op = :call; i.args = [fn(big?(t) ? :__big_isqrt : :__num_isqrt), recv]; i.ty = big?(t) ? BIG : :int; return end
-      if name == :pow && args.size == 2 && t == :int && @settled
-        ts = args.map { of(f, _1) }
-        if ts == [:int, :int]
-          i.op = :call; i.args = [fn(:__num_pow_mod), recv, *args]; i.ty = :int
-          return
-        end
-      end
-      # Choose the arithmetic representation only after receiver and argument types settle.
-      if big?(t) && name == :pow && args.size == 2 && @settled
+      # Modular products may overflow even when every operand fits in an Integer register.
+      # Choose the representation only after receiver and argument types settle.
+      if (t == :int || big?(t)) && name == :pow && args.size == 2 && @settled
         et = of(f, args[0]); mt = of(f, args[1])
         return unless et && mt
         if et == :int && (mt == :int || big?(mt))
+          base = big?(t) ? recv : coerce(f, i.block, i, recv, BIG)
           modulus = big?(mt) ? args[1] : coerce(f, i.block, i, args[1], BIG)
-          i.op = :call; i.args = [fn(:__big_pow_mod), recv, args[0], modulus]; i.ty = BIG
+          i.op = :call; i.args = [fn(:__big_pow_mod), base, args[0], modulus]; i.ty = BIG
           return
         end
       end
@@ -1605,6 +1600,7 @@ module Indus
         if %i[gcd lcm divmod remainder div modulo <=> eql? coerce fdiv].include?(name) # a binary op: the argument lifted to BIG; <=> with a non-integer is nil
           at = of(f, args[0]); return unless at
           if name == :<=> && !(%i[int int? float].include?(at) || big?(at)) then i.op = :const; i.args = [0]; i.ty = :nil; return end
+          if name == :eql? && !big?(at) && !%i[int int?].include?(at) then i.op = :const; i.args = [0]; i.ty = :bool; return end
           if at == :float # bignum <=> float / bignum.fdiv(float): through the float value
             bf = Inst.new(:call, [fn(:__big_to_f), recv]); bf.ty = :float; bf.block = i.block; i.block.insts.insert(i.block.insts.index(i), bf)
             if name == :<=> then i.op = :call; i.args = [fn(:__num_spaceship), bf, args[0]]; i.ty = :int
@@ -1612,7 +1608,6 @@ module Indus
             else i.op = :call; i.args = [fn(:__raise_type_error), Inst.new(:sconst, ["Float can't be coerced into Integer"]).tap { _1.ty = :str; _1.block = i.block; i.block.insts.insert(i.block.insts.index(i), _1) }]; i.ty = :nil end
             return
           end
-          if name == :eql? && !big?(at) then i.op = :const; i.args = [0]; i.ty = :bool; return end
           args[0] = coerce(f, i.block, i, args[0], BIG) unless big?(at)
         end
         i.op = :call; i.args = [fn(callee), recv, *args]
