@@ -2752,6 +2752,21 @@ module Indus
         n.name == :start ? emit(:gc_now, []) : const(0) # GC.start: a collection now; the rest: no-ops
       elsif n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Hash
         emit(:hnew, []) # a default (value or block), if any, is recorded by the assignment (hash_default_of)
+      elsif n.name == :[]= && (args.size == 3 || args.size == 2 && args[0].is_a?(Prism::RangeNode)) && kind_of(n.receiver) == :array # a[lo..hi] = xs / a[start, len] = xs: a splice
+        a = expr(n.receiver)
+        if args.size == 3 then start = expr(args[0]); len = expr(args[1]); v = expr(args[2])
+        else
+          r = args[0]; start = r.left ? expr(r.left) : const(0)
+          hi = r.right ? expr(r.right) : const(-1)
+          len = emit(:call, [demand(:__range_len_at), a, start, hi, const(r.exclude_end? ? 1 : 0)])
+          v = expr(args[1])
+        end
+        res = emit(:call, [demand(:__arr_splice), a, start, len, v]); res.splice_vals = true # Types wraps a non-array value as a one-element array
+        case n.receiver # the home takes the (possibly moved) handle
+        when Prism::LocalVariableReadNode then shared?(n.receiver.name) ? write_shared(n.receiver.name, res) : @locals[lname(n.receiver.name)] = res
+        when Prism::InstanceVariableReadNode then (ow = ivar_owner) ? emit(:gset, [:"#{ow}#{n.receiver.name}", res]) : emit(:fld_set, [me_val, @klass.ivar(n.receiver.name), res])
+        end
+        v
       elsif n.name == :[]=
         # a[i] = v may grow a: the result is the (possibly new) container, rebound to its home
         if n.receiver.is_a?(Prism::ParenthesesNode) && n.receiver.body.is_a?(Prism::StatementsNode) && n.receiver.body.body.size == 1 && (iw = n.receiver.body.body[0]).is_a?(Prism::InstanceVariableOrWriteNode)

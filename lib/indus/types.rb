@@ -279,6 +279,14 @@ module Indus
               c = Inst.new(:call, [fn(:__arr_sym_names), i.args[2]]); c.ty = [:arr, :str]; c.keyed_by_name = true; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               i.args[2] = c; changed = true
             end
+            if i.op == :call && i.splice_vals && (vt = of(f, i.args[4])) && !arr(vt) && vt != :dyn # a[i, n] = scalar: the one value as the replacement list
+              one = Inst.new(:const, [1]); one.ty = :int; one.block = i.block; i.block.insts.insert(i.block.insts.index(i), one)
+              z = Inst.new(:const, [0]); z.ty = :int; z.block = i.block; i.block.insts.insert(i.block.insts.index(i), z)
+              nl = Inst.new(:const, [0]); nl.ty = :nil; nl.block = i.block; i.block.insts.insert(i.block.insts.index(i), nl)
+              a1 = Inst.new(:anew, [one, nl]); a1.block = i.block; i.block.insts.insert(i.block.insts.index(i), a1)
+              st = Inst.new(:aset, [a1, z, i.args[4]]); st.block = i.block; i.block.insts.insert(i.block.insts.index(i), st)
+              i.args[4] = st; i.splice_vals = false; changed = true
+            end
             if @settled && i.op == :call && i.args[0].is_a?(Func) && %w[__arr_join __arr_flatten __arr_flatten1].include?(i.args[0].name.to_s.sub(/\$.*/, "")) && (at = of(f, i.args[1])) && arr(at) && arr(at[1]) && at[1][1] != :dyn && !(i.args[1].is_a?(Inst) && mixed_literal?(i.args[1]))
               # a typed nested array into flatten/join: flatten its typed levels first (the prelude's versions see tagged elements)
               c = Inst.new(:call, [fn(:__arr_flat1_typed), i.args[1]]); c.ty = nil; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
@@ -323,7 +331,7 @@ module Indus
             if false then i.op = :const; i.args = [t == :dyn ? 1 : 0]; i.ty = :bool; changed = true end
             if i.op == :to_f && of(f, i.args[0]) == :str then i.op = :call; i.args = [fn(:__str_to_f), i.args[0]]; i.ty = :float; changed = true end # "3.5".to_f
             if i.op == :to_f && big?(of(f, i.args[0])) then i.op = :call; i.args = [fn(:__big_to_f), i.args[0]]; i.ty = :float; changed = true end # a Bignum's float
-            if i.op == :mul && of(f, i.args[0]) == :str # "ab" * n
+            if i.op == :mul && of(f, i.args[0]) == :str && (@settled || !elem_read?(f, i.args[0])) # "ab" * n (an element read waits: its array may still widen)
               fn = fn(:__str_times); i.op = :call; i.args = [fn, *i.args]; i.ty = :str; changed = true
             end
             if true # by-type rewrites: the dyn-driven ones run as soon as a :dyn appears (dyn never narrows); the scalar-driven ones wait for @settled
@@ -660,7 +668,14 @@ module Indus
               cur = of(f, a)
               if of(f, v) && (cur.nil? || (arr(cur) && join(cur, nt) != cur))
                 a = a.args[0] while a.op == :aset # widen the container at its origin, so earlier stores see it too
-                a.op == :param ? f.ptypes[f.params.index(a)] = join(cur, nt) : a.ty = join(cur, nt); changed = true
+                if a.op == :call && a.args[0].is_a?(Func) && prelude?(a.args[0]) && !returned_param_index(a.args[0]) && arr(cur) && cur[1] && join(cur, nt)[1] == :dyn && !prelude?(f)
+                  # a prelude result ([0.5] * n) given another kind of element: copied with tagged elements first (the callee's own body keeps its shape)
+                  cp = Inst.new(:call, [fn(:__box_elems_arr), a]); cp.ty = [:arr, :dyn]; cp.block = a.block; a.block.insts.insert(a.block.insts.index(a) + 1, cp)
+                  f.all.each { |u| swap_operand(u, a, cp) unless u.equal?(cp) }
+                else
+                  a.op == :param ? f.ptypes[f.params.index(a)] = join(cur, nt) : a.ty = join(cur, nt)
+                end
+                changed = true
               end
             when :hset
               h, k, v = i.args
@@ -1011,6 +1026,14 @@ module Indus
       callee.rtype = nil
       funcs.each { |g| g.all.each { |u| u.ty = nil if u.op == :call && u.args[0].equal?(callee) } }
       callee.all.each { |u| forget_params(u.args[0], funcs, seen) if u.op == :call && u.args[0].is_a?(Func) } # what it calls was typed from its parameters
+    end
+
+    # a value read out of a container whose element type may still move (an element of a mixed literal, a
+    # loop-carried element): by-type rewrites on it wait for the settled round
+    def self.elem_read?(f, v)
+      return false unless v.is_a?(Inst)
+      v = v.args[0] while v.op == :nop && v.args[0].is_a?(Inst)
+      %i[aget hget hval_at apop].include?(v.op) || (v.op == :phi && v.args.any? { |(_, a)| a.is_a?(Inst) && %i[aget hget hval_at apop].include?(a.op) })
     end
 
     # an array literal whose every stored value is a literal nil

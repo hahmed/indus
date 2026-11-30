@@ -2252,3 +2252,20 @@ def __arr_flat1_typed(a)
 end
 def __rand_float_max(m) = __rand_float * m
 def __float_coerce(a, b) = [b.to_f, a]
+# a[start, len] = vals: the slice replaced by vals' elements; the array is rebuilt as a fresh one (its handle changes)
+def __arr_splice(a, start, len, vals)
+  start = a.length + start if start < 0
+  start = a.length if start > a.length
+  len = 0 if len < 0
+  len = a.length - start if start + len > a.length
+  out = __arr_slice(a, 0, start)
+  out = __arr_concat(out, vals)
+  __arr_concat(out, __arr_slice(a, start + len, a.length - start - len))
+end
+# the length of lo..hi over an array of a.length elements (negative hi counts from the end)
+def __range_len_at(a, lo, hi, excl)
+  lo = a.length + lo if lo < 0
+  hi = a.length + hi if hi < 0
+  n = hi - lo + (excl == 1 ? 0 : 1)
+  n < 0 ? 0 : n
+end
