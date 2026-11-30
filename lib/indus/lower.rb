@@ -2190,7 +2190,7 @@ module Indus
       end
       if n.name == :! && args.empty?
         v = expr(n.receiver)
-        return emit(:cmp, [v, const(0)], :eq) # !x : true iff x is nil/false (0)
+        return emit(:cmp, [v, const(0)], :eq).tap { _1.routed = :logical_not } # Types distinguishes truthiness from equality on tagged values
       end
       if n.name == :call && n.receiver.is_a?(Prism::LocalVariableReadNode) && (@lambdas || {})[lname(n.receiver.name)]
         return inline_lambda(@lambdas[lname(n.receiver.name)], args)
