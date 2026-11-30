@@ -1696,6 +1696,12 @@ module Indus
           return
         end
         arms = t[1].map { |c| [@classes[c], *resolve(@classes[c], name, args.size, trap_missing: true)] }
+        if name == :== && args.size == 1 && classes_of(of(f, args[0]))
+          return unless @settled
+          # Object#== is identity when this class has no override, even when
+          # another class sharing the slot supplies a custom equality method.
+          arms = arms.map { |klass, kind, payload| [klass, kind == :trap ? :identity : kind, payload] }
+        end
         if arms.all? { |(_, kind, _)| kind == :trap }
           return unless @settled # a field read whose set is provisional (a tagged scalar may still arrive and make it dyn): wait
           # none of the classes has it: Ruby's NoMethodError if this ever runs (a shim's unused matcher, dead code typed anyway)
@@ -2097,6 +2103,7 @@ module Indus
       when :fld_get then ivar_type(klass.name, payload) # the field may be set by a superclass's initialize
       when :fld_set then of(f, i.args[2])
       when :call then payload.rtype
+      when :identity then :bool
       end
     end
 

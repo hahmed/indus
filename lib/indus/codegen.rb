@@ -440,6 +440,8 @@ module Indus
             when :fld_set
               off = klass.base + payload * 8; v = args[0]
               v.float? ? @asm.fstr_off(freg(v), reg(recv), off) : @asm.str_off(reg(v, 9), reg(recv), off)
+            when :identity
+              @asm.cmp(reg(recv), reg(args[0], 9)); @asm.cset(d, :eq)
             when :trap # NoMethodError: this class has no such method
               name = :"trapmsg#{i.id}_#{klass.id}"; msg = "undefined method for an instance of #{klass.name} (NoMethodError)\n"; @asm.data(name, msg)
               @asm.adr(1, name); @asm.mov_imm(2, msg.bytesize); @asm.mov_imm(0, 2); @asm.call_write; @asm.emit(0xD4200000)

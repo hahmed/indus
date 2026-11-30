@@ -861,7 +861,12 @@ module Indus
       # take arguments as the builtin families do; packing a *rest for them would mis-shape a Hash#values_at(:a, :b))
       return args.map { expr(_1) } if klass.nil? && n.receiver && (bk = kind_of(n.receiver)) && (bk == :hash || bk == :array || bk == :str || bk == :int || bk == :float || bk == :range) # a builtin receiver: its methods take arguments as given
       cands = klass ? [klass.find_method(n.name)].compact : @classes.values.reject { prelude_class?(_1) }.filter_map { |k| k.methods[n.name] }
-      cands = cands.select { @defs_by_func[_1] }
+      if klass && @single_subs
+        # Retagging preserves the allocation's base kind. Include its singleton methods
+        # when shaping arguments, rather than silently omitting their defaults and rest.
+        cands += @single_subs.values.select { |sub| sub.superclass == klass }.filter_map { |sub| sub.find_method(n.name) }
+      end
+      cands = cands.uniq.select { @defs_by_func[_1] }
       needs = args.last.is_a?(Prism::KeywordHashNode) || cands.any? { |f| f.rest || @defs_by_func[f].parameters&.then { |ps| ps.optionals.any? || ps.keywords.any? || ps.keyword_rest.is_a?(Prism::KeywordRestParameterNode) } }
       needs ||= args.any? { _1.is_a?(Prism::SplatNode) } # m(*a): the splat is spread by the callee's shape
       return args.map { expr(_1) } unless needs
