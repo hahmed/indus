@@ -764,6 +764,9 @@ module Indus
       # compiler bug surfacing as a refusal, not as a wrong answer
       funcs.each do |f|
         f.all.each do |i|
+          if i.op == :class_id && !classes_of(of(f, i.args[0]))
+            raise "class-id receiver widened after object dispatch in #{f.name}: #{of(f, i.args[0]).inspect}; refusing an invalid object load"
+          end
           next unless (a = i.assumed)
           v, kind = a; t = of(f, v)
           t = t[1] if cell?(t) # the operand became a cell holding the container (reads go through cell_get now)
