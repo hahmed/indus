@@ -3759,12 +3759,16 @@ module Indus
       out += ps.optionals.map { |o| [:opt, o.name, o.value] }
       out << [:rest, ps.rest.name || :__rest] if ps.rest.is_a?(Prism::RestParameterNode)
       out += ps.posts.map(&:name) if ps.respond_to?(:posts) && ps.posts
+      raise "keyword rest in an inlined block: not supported" if ps.keyword_rest
+      out += ps.keywords.map { |kp| [:keyword, kp.name, kp.respond_to?(:value) ? kp.value : nil] }
       out
     end
 
     # bind a block's parameters to the yielded values (proc semantics: missing -> nil, extras dropped, one array auto-splats)
-    def bind_block_params(params, vals, pfx)
-      plain = params.reject { _1.is_a?(Array) && _1[0] == :rest }
+    def bind_block_params(params, vals, pfx, keywords = {})
+      known = params.select { _1.is_a?(Array) && _1[0] == :keyword }.map { _1[1] }
+      raise "unknown block keywords: #{(keywords.keys - known).join(', ')}" unless (keywords.keys - known).empty?
+      plain = params.reject { _1.is_a?(Array) && %i[rest keyword].include?(_1[0]) }
       if vals.size == 1 && plain.size > 1 && (kind_of_value(vals[0]) == :array) # |a, b| given one array: destructured
         a = vals[0]; vals = plain.each_index.map { |k| emit(:idx, [a, const(k)]) }
       end
@@ -3778,6 +3782,9 @@ module Indus
             rest = vals[k..] || []
             @locals[:"#{pfx}#{p[1]}"] = pack_values(rest); k += rest.size
           when :opt then @locals[:"#{pfx}#{p[1]}"] = vals[k] || expr(p[2]); k += 1
+          when :keyword
+            raise "missing block keyword: #{p[1]}" unless keywords.key?(p[1]) || p[2]
+            @locals[:"#{pfx}#{p[1]}"] = keywords.key?(p[1]) ? keywords[p[1]] : expr(p[2])
           else # nested destructuring: |(b, c)|
             v = vals[k] || nil_const; k += 1
             p.each_with_index { |nm, j| @locals[:"#{pfx}#{nm}"] = emit(:idx, [v, const(j)]) if nm.is_a?(Symbol) }
@@ -3792,10 +3799,17 @@ module Indus
       # yield(*a) / yield(x, *a): the splatted array's elements are the yielded values. With a single splat and a plain
       # parameter list the parameters take the elements by index (missing -> nil); a block *rest takes the array itself
       vals = []
+      keywords = {}
+      takes_keywords = params.any? { _1.is_a?(Array) && _1[0] == :keyword }
       arg_nodes.each do |a|
-        if a.is_a?(Prism::SplatNode)
+        if takes_keywords && a.is_a?(Prism::KeywordHashNode)
+          a.elements.each do |pair|
+            raise "dynamic keywords yielded to a block: not supported" unless pair.is_a?(Prism::AssocNode) && pair.key.is_a?(Prism::SymbolNode)
+            keywords[pair.key.unescaped.to_sym] = expr(pair.value)
+          end
+        elsif a.is_a?(Prism::SplatNode)
           sp = a.expression ? expr(a.expression) : @locals.fetch(lname(:__rest)) { raise "anonymous * outside a method taking *" }
-          plain = params.reject { _1.is_a?(Array) && _1[0] == :rest }
+          plain = params.reject { _1.is_a?(Array) && %i[rest keyword].include?(_1[0]) }
           if arg_nodes.size == 1 && params.size == 1 && params[0].is_a?(Array) && params[0][0] == :rest then vals << [:rest_array, sp]
           else # the elements, as many as parameters remain to fill (missing ones nil)
             need = [plain.size - vals.size, 0].max
@@ -3817,7 +3831,7 @@ module Indus
       saved_pfx, @name_pfx = @name_pfx, nil
       saved_ret, @ret_exit = @ret_exit, nil        # a `return` in the block would return from the caller: unsupported
       saved_owner = @owner; @owner = @block_owner_stack.last if @block_owner_stack&.any? # the block's constants: the caller's scope
-      bind_block_params(params, vals, bpfx)
+      bind_block_params(params, vals, bpfx, keywords)
       @blk_pfx = (@blk_pfx || []) << bpfx
       last = nil
       last = run_body(body, bpfx)
