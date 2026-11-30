@@ -3684,6 +3684,7 @@ module Indus
 
     # a block's parameter shapes: a name, [names] for |(a, b)| destructuring, [:rest, name] for |*rest|, [:opt, name, default node]
     def block_param_shapes(ps)
+      return [] unless ps # explicit || has a BlockParametersNode with no ParametersNode
       out = ps.requireds.map { |r| r.respond_to?(:name) ? r.name : r.lefts.map { |l| l.respond_to?(:name) ? l.name : l.lefts.map(&:name) } }
       out += ps.optionals.map { |o| [:opt, o.name, o.value] }
       out << [:rest, ps.rest.name || :__rest] if ps.rest.is_a?(Prism::RestParameterNode)

@@ -171,7 +171,7 @@ module Indus
 
       # block parameters get the element kind of what is iterated, then the body is walked
       if blk
-        params = blk.parameters.is_a?(Prism::BlockParametersNode) ? blk.parameters.parameters.requireds.map { _1.respond_to?(:name) ? _1.name : nil } : [] # |(a, b)| destructures: no name for that slot
+        params = blk.parameters.is_a?(Prism::BlockParametersNode) && blk.parameters.parameters ? blk.parameters.parameters.requireds.map { _1.respond_to?(:name) ? _1.name : nil } : [] # |(a, b)| destructures: no name for that slot
         benv = env # blocks share the enclosing locals
         case n.name
         when :tap, :then, :yield_self, :instance_exec then benv[params[0]] = recv if params[0] && recv # the receiver itself
