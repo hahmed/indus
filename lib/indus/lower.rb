@@ -1512,7 +1512,7 @@ module Indus
       when Prism::ConstantReadNode
         if n.name == :ARGV then emit(:anew, [const(0), emit(:sconst, [""])]) # no arguments: an empty array of strings (ARGV[k] is nil, ARGV.size 0)
         elsif (o = const_owner(n.name)) then emit(:gget, [:"#{o}::#{n.name}"]) # a class's constant, found lexically
-        elsif (@classes[n.name] || @modules.include?(n.name)) && !has_const?(n.name) then emit(:sconst, [n.name.to_s]) # a class or module as a value: its name (classes are names at run time)
+        elsif (@classes[n.name] || @modules.include?(n.name)) && !has_const?(n.name) then emit(:sconst, [n.name.to_s]).tap { _1.class_origin = n } # preserve a class/module value's identity separately from its String representation
         else emit(:gget, [n.name]) end
       when Prism::ConstantWriteNode
         v = expr(n.value); emit(:gset, [n.name, v]); v
@@ -1920,6 +1920,9 @@ module Indus
     end
 
     def call(n)
+      if n.receiver.is_a?(Prism::LocalVariableReadNode) && (value = @locals[lname(n.receiver.name)]) && value.class_origin
+        return call(n.copy(receiver: value.class_origin))
+      end
       args = n.arguments&.arguments || []
       # a[(1..)] / s[(..2)]: the parentheses around a range argument mean nothing
       if %i[[] slice []= byteslice values_at].include?(n.name) && args.any? { |a| a.is_a?(Prism::ParenthesesNode) && a.body.is_a?(Prism::StatementsNode) && a.body.body.size == 1 && a.body.body[0].is_a?(Prism::RangeNode) }

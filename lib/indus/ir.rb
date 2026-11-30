@@ -1,6 +1,7 @@
 # SSA IR: values, blocks, functions.
 module Indus
   class Inst
+    attr_accessor :class_origin # constant AST for a statically known class/module value; never inferred from a String
     attr_accessor :bound_to # the generic instance a call last took its result type from
     attr_accessor :assumed # [operand, type] an irreversible by-type rewrite relied on; checked after typing
     attr_accessor :hoisted # a const moved to a loop preheader: lives in a register across the loop
