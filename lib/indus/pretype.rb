@@ -108,7 +108,7 @@ module Indus
             n.elements.each { |e| next unless e.is_a?(Prism::AssocNode); ks = join(ks, expr(e.key, env, klass, fkey)); vs = join(vs, expr(e.value, env, klass, fkey)) }
             [:hash, ks, vs]
           when Prism::RangeNode then (expr(n.left, env, klass, fkey); expr(n.right, env, klass, fkey); [:range])
-          when Prism::ParenthesesNode then n.body.body.map { expr(_1, env, klass, fkey) }.last
+          when Prism::ParenthesesNode then n.body ? expr(n.body, env, klass, fkey) : :nil
           when Prism::StatementsNode then n.body.map { expr(_1, env, klass, fkey) }.last
           when Prism::LocalVariableReadNode then env[n.name]
           when Prism::LocalVariableWriteNode, Prism::LocalVariableOrWriteNode, Prism::LocalVariableAndWriteNode

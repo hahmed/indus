@@ -1246,7 +1246,7 @@ module Indus
       when Prism::IntegerNode then :int
       when Prism::FloatNode then :float
       when Prism::StringNode, Prism::InterpolatedStringNode then :str
-      when Prism::ParenthesesNode then kind_of(n.body.body.last)
+      when Prism::ParenthesesNode then n.body ? kind_of(n.body.body.last) : :nil
       when Prism::LocalVariableReadNode then (@kinds || {})[lname(n.name)]
       when Prism::InstanceVariableReadNode then (@ivar_kinds || {})[[@klass&.name, n.name]]
       when Prism::CallNode
@@ -1647,7 +1647,7 @@ module Indus
       when Prism::InterpolatedSymbolNode # :"a#{x}": the string, interned at run time
         str = expr(Prism::InterpolatedStringNode.new(n.send(:source), 0, n.location, 0, nil, n.parts, nil))
         emit(:call, [demand(:__str_to_sym), str])
-      when Prism::ParenthesesNode then n.body.body.map { expr(_1) }.last
+      when Prism::ParenthesesNode then n.body ? (n.body.body.map { expr(_1) }.last || nil_const) : nil_const
       when Prism::StringNode then emit(:sconst, [n.unescaped])
       when Prism::InterpolatedStringNode # "a#{x}b" -> concat chain
         parts = n.parts.map do |part|
@@ -1856,7 +1856,7 @@ module Indus
     # the locals map is the SSA renamer, so a narrowing is one assignment.
     def facts(n, truth)
       case n
-      when Prism::ParenthesesNode then facts(n.body.body.last, truth)
+      when Prism::ParenthesesNode then facts(n.body&.body&.last, truth)
       when Prism::AndNode then truth ? facts(n.left, true) + facts(n.right, true) : []
       when Prism::OrNode then truth ? [] : facts(n.left, false) + facts(n.right, false)
       when Prism::CallNode
@@ -1885,7 +1885,9 @@ module Indus
         cond_branch(n.right, tb, eb); unnarrow(facts(n.left, true), saved)
       when Prism::OrNode
         mid = @f.new_block(:or); cond_branch(n.left, tb, mid); @cur = mid; cond_branch(n.right, tb, eb)
-      when Prism::ParenthesesNode then cond_branch(n.body.body.last, tb, eb)
+      when Prism::ParenthesesNode
+        if n.body && n.body.body.any? then cond_branch(n.body.body.last, tb, eb)
+        else emit(:condbr, [nil_const, tb, eb]) end
       else
         c = expr(n)
         emit(:condbr, [c, tb, eb])
