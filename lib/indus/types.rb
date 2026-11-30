@@ -1225,6 +1225,9 @@ module Indus
         callee.rtype = nt # the callee's returned container: its stores box, through its own ret flow
       when :hval_at, :hkey_at, :fld_get, :gget
         return false # a value read out of a hash's own storage / a field / a global: relabelling it would promise tagged
+      when :aget, :hget, :apop
+        return false unless prelude?(f) # user code: the converting copy at the use (the prelude's flatten/pairs builders keep the relabel they were written against)
+        v.ty = nt
                      # elements the container does not hold. The flow inserts a converting copy instead.
       else v.ty = nt
       end
