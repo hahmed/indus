@@ -1757,15 +1757,15 @@ end
 def __str_next_bang(s) = __str_succ_bang(s)
 # sub!/gsub! with string patterns: the replacement may lengthen the string -- only when it fits the capacity
 def __str_sub_bang(s, pat, rep)
+  return nil unless __str_include_p(s, pat)
   r = __str_sub(s, pat, rep)
-  return nil if r == s
   __trap if r.length > __ld(__handle(s) - 16)
   __str_replace_bytes(s, r)
   s
 end
 def __str_gsub_bang(s, pat, rep)
+  return nil unless __str_include_p(s, pat)
   r = __str_gsub(s, pat, rep)
-  return nil if r == s
   __trap if r.length > __ld(__handle(s) - 16)
   __str_replace_bytes(s, r)
   s
