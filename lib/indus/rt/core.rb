@@ -947,6 +947,10 @@ class RangeError < StandardError
 end
 class FloatDomainError < RangeError
 end
+module Math
+  class DomainError < StandardError
+  end
+end
 # catch/throw ride on the exception machinery: throw raises this, catch rescues it by tag
 class IndusThrow < StandardError
   attr_reader :tag, :value

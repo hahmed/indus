@@ -609,8 +609,8 @@ end
 def __num_lcm(a, b) = a == 0 || b == 0 ? 0 : __num_abs(a * b) / __num_gcd(a, b)
 
 def __num_digits(n)
+  raise Math::DomainError, "out of domain" if n < 0
   out = []
-  n = 0 - n if n < 0
   if n == 0
     out.push(0)
   end
@@ -699,6 +699,12 @@ def __arr_slice(a, start, len)
     i = i + 1
   end
   out
+end
+
+# An empty array prints nothing; an empty String element still prints one newline.
+def __arr_puts(a)
+  puts __arr_lines(a) if a.length > 0
+  0
 end
 
 # puts of an array: each element on its own line (nested arrays flattened, nil as an empty line)
@@ -1301,8 +1307,8 @@ def __num_isqrt(n)
 end
 
 def __num_digits(n)
+  raise Math::DomainError, "out of domain" if n < 0
   out = []
-  n = 0 - n if n < 0
   return [0] if n == 0
   while n > 0
     out.push(n % 10)
@@ -1754,6 +1760,8 @@ end
 def __num_remainder(a, b) = a - b * (a.abs / b.abs) * (a < 0 ? -1 : 1) * (b < 0 ? -1 : 1)
 def __num_modulo(a, b) = a % b
 def __num_digits1(n, base)
+  raise Math::DomainError, "out of domain" if n < 0
+  raise ArgumentError, "invalid radix " + base.to_s if base < 2
   out = []
   return [0] if n == 0
   while n > 0
@@ -1983,24 +1991,34 @@ def __num_div(a, b) = (a / b).floor
 def __num_gcdlcm(a, b) = [__num_gcd(a, b), __num_lcm(a, b)]
 def __num_coerce(a, b) = [b, a]
 
-# bsearch (find-minimum mode): the first element for which the block is truthy; the block answers true/false (or nil)
+# Boolean results find the first true; numeric results find any zero.
 def __arr_bsearch_fn(a, pred)
-  lo = 0
-  hi = a.length
-  while lo < hi
-    mid = (lo + hi) / 2
-    if pred.call(a[mid]) then hi = mid else lo = mid + 1 end
-  end
-  lo < a.length ? a[lo] : nil
+  index = __arr_bsearch_index_fn(a, pred)
+  index.nil? ? nil : a[index]
 end
 def __arr_bsearch_index_fn(a, pred)
   lo = 0
   hi = a.length
+  found = nil
   while lo < hi
     mid = (lo + hi) / 2
-    if pred.call(a[mid]) then hi = mid else lo = mid + 1 end
+    value = __to_dyn(pred.call(a[mid]))
+    if __same(value, 0) || __tag(value) == 10
+      if __dyn_truthy(value)
+        found = mid
+        hi = mid
+      else
+        lo = mid + 1
+      end
+    elsif __dyn_numeric(value)
+      number = __dyn_num(value)
+      return mid if number == 0.0
+      if number > 0.0 then lo = mid + 1 else hi = mid end
+    else
+      raise TypeError, "bsearch block must return numeric, true, false, or nil"
+    end
   end
-  lo < a.length ? lo : nil
+  found
 end
 
 def __hash_assoc(h, k) = __hkey_p(h, k) ? [k, h[k]] : nil

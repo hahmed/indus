@@ -142,7 +142,7 @@ module Indus
               g = Inst.new(:cell_get, [i.args[1]]); g.ty = ct[1]; g.block = i.block; i.block.insts.insert(i.block.insts.index(i), g)
               i.args[1] = g; changed = true
             end
-            if i.op == :todyn && (vt = of(f, i.args[0])) # tag by what the operand turned out to be
+            if @settled && i.op == :todyn && (vt = of(f, i.args[0])) # irreversible tag choice: the operand may widen before settle
               if vt == :dyn then i.op = :nop else i.op = :box; i.args = [i.args[0], vt] end
               i.ty = :dyn; changed = true
             end
@@ -356,7 +356,10 @@ module Indus
                 i.op = :call; i.args = [fn(:__dyn_length), i.args[0]]; i.ty = :int; changed = true
               end
               if @settled && %i[puts_v p_v print_v].include?(i.op) && (t = of(f, i.args[0])) && (arr(t) || hsh(t)) # p arr -> inspect; puts arr -> one element per line
-                name = i.op == :puts_v && arr(t) ? :__arr_lines : arr(t) ? :__arr_inspect : t[1] == :sym ? :__hash_inspect_sym : t[1] == :dyn ? :__hash_inspect_dyn : :__hash_inspect
+                if i.op == :puts_v && arr(t)
+                  i.op = :call; i.args = [fn(:__arr_puts), i.args[0]]; changed = true; next
+                end
+                name = arr(t) ? :__arr_inspect : t[1] == :sym ? :__hash_inspect_sym : t[1] == :dyn ? :__hash_inspect_dyn : :__hash_inspect
                 c = Inst.new(:call, [fn(name), i.args[0]]); c.ty = :str; c.block = i.block
                 i.block.insts.insert(i.block.insts.index(i), c); i.args = [c]; i.op = i.op == :print_v ? :print_str : :puts_str; changed = true
               end
@@ -466,7 +469,11 @@ module Indus
                 end
                 i.op = :call; i.args = [fn(:__format), i.args[0], a]; i.ty = :str; changed = true; next
               end
-              if %i[add sub mul div cmp].include?(i.op) && (of(f, i.args[0]) == :dyn || of(f, i.args[1]) == :dyn)
+              if @settled && i.op == :cmp && i.routed == :logical_not && of(f, i.args[0]) == :dyn
+                c = Inst.new(:call, [fn(:__dyn_truthy), i.args[0]]); c.ty = :bool; c.block = i.block
+                i.block.insts.insert(i.block.insts.index(i), c); i.args[0] = c; i.routed = nil; changed = true
+              end
+              if %i[add sub mul div cmp].include?(i.op) && i.routed != :logical_not && (of(f, i.args[0]) == :dyn || of(f, i.args[1]) == :dyn)
                 dyn_op(f, i)
               end
               # a shift whose count is not known to be in range (negative counts shift the other way; a left shift past 63 bits
@@ -1734,6 +1741,7 @@ module Indus
         i.op = :call; i.args = [fn(:__class_name), cid]; i.ty = :str; return
       end
       if poly?(t) # one arm per class: [klass, kind, payload]; a class without the method traps if reached
+        return if !@settled && %i[fld_get gget].include?(recv.op) && %i[any? all? none? one?].include?(name) # container predicates: a provisional class set may still widen to dyn
         if %i[to_s inspect].include?(name) && args.empty? && t[1].none? { @classes[_1].find_method(name) } # Object's default: #<Klass>, by class id
           return unless @settled || recv.op != :fld_get # the field may still widen to dyn
           # the slot may hold nil (the 0 word): "nil"/"" then, else #<Klass> by class id
@@ -1880,7 +1888,7 @@ module Indus
       if t == :dyn && args.size == 1 && %i[include? join first last].include?(name) && (dh = fnq(:"__dyn_#{name.to_s.sub('?', '_p')}#{%i[first last].include?(name) ? 1 : ''}"))
         i.op = :call; i.args = [dh, recv, args[0]]; return # the tag picks the family at run time
       end
-      if t == :dyn && %i[sum min max sort uniq join length size first last reverse flatten compact each map select reject include? empty? count keys values].include?(name)
+      if t == :dyn && %i[sum min max sort uniq join length size first last reverse flatten compact each map select reject include? empty? count keys values any? all? none? one?].include?(name)
         # a container method on a tagged value: the container families both define it, so the
         # tag decides at run time (array or hash) and the typed method runs on what comes out
         fams = %w[arr hash].select { |fm| prelude_method(fm, name, args.size) }
