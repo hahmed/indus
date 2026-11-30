@@ -1784,6 +1784,16 @@ module Indus
         end
         i.op = :call; i.args = [fn(t == :str ? :__str_spaceship : :__num_spaceship), recv, *args]; return
       end
+      if !@settled && %i[int int? float str bool sym].include?(t) && @lower.user_family_defs&.include?(:"__nil_#{name}")
+        # Discover both pending targets before settled rewrites can commit shared field types.
+        family = %i[int int? float].include?(t) ? "num" : t.to_s
+        [[family, t == :int? ? :int : t], ["nil", :nil]].each do |fm, receiver_type|
+          next unless (callee = prelude_method(fm, name, args.size))
+          [receiver_type, *args.map { of(f, _1) }].each_with_index do |type, k|
+            callee.ptypes[k] = join(callee.ptypes[k], type) if type
+          end
+        end
+      end
       return if %i[int float str bool sym].include?(t) && !@settled && @lower.user_family_defs&.include?(:"__nil_#{name}") && %i[phi param aget hget call].include?(recv.op) # a `class NilClass` def of this name exists: the receiver may still turn nullable -- wait
       if t == :int? && !i.dyn_split && @lower.user_family_defs&.include?(:"__nil_#{name}") && (nf = prelude_method("nil", name, args.size)) # a nullable int calling a user `class NilClass` def: the sentinel decides
         return unless @settled # (wait: the receiver may still narrow)

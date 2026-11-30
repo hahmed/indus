@@ -29,6 +29,23 @@ A PASS count is an observation at this revision, not an improvement claim. Earli
 reported counts have not been rerun on a matched compiler/extraction/environment
 baseline, so this measurement alone cannot establish a regression or attribute one.
 
+## Integer rerun after discovering deferred family targets before settlement
+
+The typing fix following `1f6b58f` brings Integer to **211 PASS, 64 FAIL,
+76 REJECT, 55 ERROR, 116 HARNESS-SKEW** over the same 522 examples. The runner
+used one worker. String has not yet been rerun with the typing fix.
+
+To compare categories fairly, reclassify the original 89 `Metal.run` Integer
+rows from REJECT to ERROR: the original run then has 76 REJECT and 124 ERROR.
+PASS rises from 149 to 211; native failures falling into assertions account
+for some additional FAIL rows. These are not all solved cases.
+
+A reduced regression stores scalar values through a method inherited from
+Object into a shared constructor field. Lowering pending numeric/nil family
+callees only during settled dispatch previously widened that field after its
+object-dispatch rewrite. Discovering and typing those targets earlier lets the
+field reach its tagged representation before the irreversible decision.
+
 ## Reproduce
 
 Given extracted examples in `build/rubyspec-ex-string` and
