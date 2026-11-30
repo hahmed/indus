@@ -300,6 +300,20 @@ def __big_pow(a, e)
   result
 end
 
+# Reduce after every multiply: modular powers must not build the full power.
+def __big_pow_mod(a, e, modulus)
+  raise(RangeError, "Integer#pow() 1st argument cannot be negative when 2nd argument specified") if e < 0
+  raise(ZeroDivisionError, "divided by 0") if __big_zero_p(modulus)
+  result = [0, 1]
+  base = __big_dup(a)
+  while e > 0
+    result = __big_mod(__big_mul(result, base), modulus) if e & 1 == 1
+    e = e >> 1
+    base = __big_mod(__big_mul(base, base), modulus) if e > 0
+  end
+  __big_mod(result, modulus)
+end
+
 def __big_even_p(a) = a.length == 1 || a[1] & 1 == 0
 def __big_odd_p(a) = a.length > 1 && a[1] & 1 == 1
 def __big_negative_p(a) = a[0] == 1 && a.length > 1

@@ -2257,7 +2257,7 @@ module Indus
         emit(:print_v, [expr(args[0])])   # no newline
       elsif n.name == :Integer && n.receiver.nil? && args.size == 1
         r = emit(:to_i, [expr(args[0])]); r.strict = true; r # Integer("junk") raises ArgumentError (Types: a String goes to __kernel_integer)
-      elsif n.name == :Integer && n.receiver.nil? && args.size == 2 then expr(n.copy(name: :to_i, receiver: args[0], arguments: n.arguments.copy(arguments: [args[1]]))) # Integer("1f", 16)
+      elsif n.name == :Integer && n.receiver.nil? && args.size == 2 then emit(:call, [demand(:__kernel_integer_base), expr(args[0]), expr(args[1])]) # strict parsing, unlike String#to_i
       elsif n.name == :Float && n.receiver.nil? && args.size == 1 then emit(:to_f, [expr(args[0])])
       elsif n.name == :String && n.receiver.nil? && args.size == 1 then to_s(expr(args[0]))
       elsif n.name == :Array && n.receiver.nil? && args.size == 1 # Array(x): nil -> [], an array itself, a range its elements, a scalar wrapped
@@ -2635,7 +2635,7 @@ module Indus
         emit(:libm, [n.name, expr(args[0])])
       elsif n.name == :** then emit(:pow, [expr(n.receiver), expr(args[0])]) # ipow or libm pow, by type
       elsif n.name == :pow && args.size == 1 && n.receiver && !const_recv?(n) then emit(:pow, [expr(n.receiver), expr(args[0])])
-      elsif n.name == :pow && args.size == 2 && n.receiver && !const_recv?(n) then emit(:call, [demand(:__num_pow_mod), expr(n.receiver), expr(args[0]), expr(args[1])])
+      elsif n.name == :pow && args.size == 2 && n.receiver && !const_recv?(n) then emit(:mcall, [:pow, expr(n.receiver), expr(args[0]), expr(args[1])])
       elsif %i[length size bytesize].include?(n.name) && args.empty? && n.receiver then emit(:alen, [expr(n.receiver)])
       elsif (n.name == :even? || n.name == :odd?) && args.empty? && n.receiver
         emit(:cmp, [emit(:and, [expr(n.receiver), const(1)]), const(0)], n.name == :even? ? :eq : :ne)
