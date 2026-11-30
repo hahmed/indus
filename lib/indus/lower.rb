@@ -1596,7 +1596,7 @@ module Indus
         emit(:br, [@loop[:exit]])
         @cur = @f.new_block(:dead); const(0)
       when Prism::ReturnNode
-        v = n.arguments ? expr(jump_value(n.arguments.arguments)) : const(0)
+        v = n.arguments ? expr(jump_value(n.arguments.arguments)) : nil_const # a bare return: nil
         if @ret_exit # returning from an inlined callee: jump to its exit with the value
           @ret_exit[:arms] << [@cur, @locals.dup, v]
           emit(:br, [@ret_exit[:block]])
@@ -3186,7 +3186,9 @@ module Indus
         if recv && n.block.is_a?(Prism::BlockNode) && !(n.name == :cycle && args.empty?)
           src = n.send(:source); loc = n.location
           produced = n.name == :cycle ? Prism::CallNode.new(src, 0, loc, 0, recv, nil, :*, loc, nil, Prism::ArgumentsNode.new(src, 0, loc, 0, args), nil, nil, nil) : n.copy(block: nil, name: { each_codepoint: :codepoints, each_grapheme_cluster: :grapheme_clusters, each_line: :lines, each_char: :chars, each_byte: :bytes }.fetch(n.name, n.name))
-          return block_call(Prism::CallNode.new(src, 0, loc, 0, produced, nil, :each, loc, nil, nil, nil, nil, n.block), [])
+          res = block_call(Prism::CallNode.new(src, 0, loc, 0, produced, nil, :each, loc, nil, nil, nil, nil, n.block), [])
+          return expr(recv) if %i[scan each_char each_byte each_line each_codepoint each_grapheme_cluster].include?(n.name) # these return the receiver
+          return res
         end
       when :fill # xs.fill { |i| v }: xs.replace(Array.new(xs.size) { |i| v })
         if recv && n.block.is_a?(Prism::BlockNode) && args.empty?
@@ -4000,7 +4002,7 @@ module Indus
     end
 
     def lower_chain(tests, else_body)
-      return (else_body.map { expr(_1) }.last || const(0)) if tests.empty?
+      return (else_body.map { expr(_1) }.last || nil_const) if tests.empty? # no arm taken and no else: nil
       (conds, body, arm_facts), *rest = tests
       arm_facts ||= []
       tb, eb, mb = @f.new_block(:then), @f.new_block(:else), @f.new_block(:merge)
@@ -4011,7 +4013,7 @@ module Indus
         emit(:condbr, [v, tb, nxt]); @cur = nxt
       end
       before = @locals.dup
-      @cur = tb; narrow(arm_facts); tv = body.map { expr(_1) }.last || const(0); unnarrow(arm_facts, before)
+      @cur = tb; narrow(arm_facts); tv = body.map { expr(_1) }.last || nil_const; unnarrow(arm_facts, before)
       tend, tl = @cur, @locals; emit(:br, [mb]) unless @cur.term
       @cur = eb; @locals = before.dup; ev = lower_chain(rest, else_body); eend, el = @cur, @locals; emit(:br, [mb]) unless @cur.term
       @cur = mb; @locals = merge_locals(mb, [[tend, tl], [eend, el]])

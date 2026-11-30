@@ -280,6 +280,9 @@ module Indus
               c = Inst.new(:call, [fn(:__arr_sym_names), i.args[2]]); c.ty = [:arr, :str]; c.keyed_by_name = true; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               i.args[2] = c; changed = true
             end
+            if i.op == :pcall && (jt = of(f, i)) && (jt == :int? || jt == :dyn || jt == :float || jt == :str) # the arms agree on one result representation: an arm returning nil / an int takes the join's (the sentinel, a box)
+              i.args[0].each { |(_, kd, pl)| next unless kd == :call && pl.rtype && pl.rtype != jt && (%i[nil int].include?(pl.rtype) || jt == :dyn); pl.rtype = jt; changed = true }
+            end
             if i.op == :call && i.splice_vals && (vt = of(f, i.args[4])) && !arr(vt) && vt != :dyn # a[i, n] = scalar: the one value as the replacement list
               one = Inst.new(:const, [1]); one.ty = :int; one.block = i.block; i.block.insts.insert(i.block.insts.index(i), one)
               z = Inst.new(:const, [0]); z.ty = :int; z.block = i.block; i.block.insts.insert(i.block.insts.index(i), z)
@@ -1536,7 +1539,8 @@ module Indus
         # :nil as a joined type can still widen (an arm whose type has not arrived yet joins as
         # nil); only a literal nil is certainly nil
         all_nil_elem = i.args[0].op == :aget && @settled && (ct = of(f, i.args[0].args[0])) && arr(ct) && ct[1] == :nil && i.args[0].args[0].is_a?(Inst) && literal_origin?(i.args[0].args[0]) && !mixed_literal?(i.args[0].args[0]) && all_nil_literal?(i.args[0].args[0]) # an element of an all-nil literal ([nil, nil])
-        return unless all_nil_elem || i.args[0].op == :const || i.args[0].op == :phi && i.args[0].args.all? { |(_, v)| v.op == :const && v.ty == :nil }
+        nil_field = @settled && %i[fld_get gget].include?(i.args[0].op) # a field / global that is nil wherever it is written, after the fixpoint
+        return unless all_nil_elem || nil_field || i.args[0].op == :const || i.args[0].op == :phi && i.args[0].args.all? { |(_, v)| v.op == :const && v.ty == :nil }
         i.op = :sconst; i.args = ["nil"]
       when :sym then i.op = :call; i.args = [fn(:__sym_inspect), i.args[0]]
       else
