@@ -378,7 +378,8 @@ module Indus
             if false then i.op = :const; i.args = [t == :dyn ? 1 : 0]; i.ty = :bool; changed = true end
             if i.op == :to_f && of(f, i.args[0]) == :str then i.op = :call; i.args = [fn(:__str_to_f), i.args[0]]; i.ty = :float; changed = true end # "3.5".to_f
             if i.op == :to_f && big?(of(f, i.args[0])) then i.op = :call; i.args = [fn(:__big_to_f), i.args[0]]; i.ty = :float; changed = true end # a Bignum's float
-            if i.op == :mul && of(f, i.args[0]) == :str && (@settled || !elem_read?(f, i.args[0])) # "ab" * n (an element read waits: its array may still widen)
+            if i.op == :mul && of(f, i.args[0]) == :str && !provisional?(f, i.args[0]) # literal strings are stable; inferred strings wait
+              assume_type(f, i, i.args[0])
               fn = fn(:__str_times); i.op = :call; i.args = [fn, *i.args]; i.ty = :str; changed = true
             end
             if true # by-type rewrites: the dyn-driven ones run as soon as a :dyn appears (dyn never narrows); the scalar-driven ones wait for @settled
