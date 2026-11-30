@@ -1564,6 +1564,23 @@ module Indus
         recv = coerce(f, i.block, i, recv, BIG); i.args[1] = recv; t = BIG
       end
       if name == :__isqrt_of && t then i.op = :call; i.args = [fn(big?(t) ? :__big_isqrt : :__num_isqrt), recv]; i.ty = big?(t) ? BIG : :int; return end
+      if name == :pow && args.size == 2 && t == :int && @settled
+        ts = args.map { of(f, _1) }
+        if ts == [:int, :int]
+          i.op = :call; i.args = [fn(:__num_pow_mod), recv, *args]; i.ty = :int
+          return
+        end
+      end
+      # Choose the arithmetic representation only after receiver and argument types settle.
+      if big?(t) && name == :pow && args.size == 2 && @settled
+        et = of(f, args[0]); mt = of(f, args[1])
+        return unless et && mt
+        if et == :int && (mt == :int || big?(mt))
+          modulus = big?(mt) ? args[1] : coerce(f, i.block, i, args[1], BIG)
+          i.op = :call; i.args = [fn(:__big_pow_mod), recv, args[0], modulus]; i.ty = BIG
+          return
+        end
+      end
       if big?(t) && name == :to_s && args.size == 1 then i.op = :call; i.args = [fn(:__big_to_s1), recv, args[0]]; i.ty = :str; return end # a Bignum in a base
       if big?(t) && (bm = BIG_METHODS[name]) && (bm[0].nil? || args.size <= 1) # a method on a Bignum: the prelude's
         callee, rt = bm
