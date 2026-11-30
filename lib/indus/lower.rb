@@ -2245,7 +2245,10 @@ module Indus
         end
         r
       elsif n.name == :p && n.receiver.nil? && args.size > 1 # p a, b: every argument evaluated, then one line each
-        vals = args.map { |a| inline_inspect?(a) ? [:str, inspect_str(a)] : class_valued?(a) ? [:puts, expr(a)] : [:p, expr(a)] }
+        vals = args.map do |a| # inspect only after every argument's effects; constant names have no effects
+          if (a.is_a?(Prism::ConstantReadNode) || a.is_a?(Prism::ArrayNode) && a.elements.all? { _1.is_a?(Prism::NilNode) }) && inline_inspect?(a) then [:str, inspect_str(a)]
+          else [class_valued?(a) ? :puts : :p, expr(a)] end
+        end
         vals.each { |(k, v)| emit(k == :str ? :puts_str : k == :puts ? :puts_v : :p_v, [v]) }; return const(0)
       elsif n.name == :p && n.receiver.nil? && args.size == 1 then p_one(args[0])
       elsif n.name == :inspect && args.empty? && n.receiver then inspect_str(n.receiver)
@@ -2500,6 +2503,7 @@ module Indus
         else emit(:call, [demand(:__rand_int), expr(args[0])]) end
       elsif n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Array
         len = args[0] ? expr(args[0]) : const(0); fill = args[1] ? expr(args[1]) : (c = const(0); c.ty = :nil; c)
+        fill = emit(:box, [fill]) unless args[1] # real nil-filled storage, not an untyped empty-array seed
         emit(:anew, [len, fill])
       elsif n.name == :new && (n.receiver.is_a?(Prism::ConstantReadNode) || n.receiver.is_a?(Prism::ConstantPathNode)) && @classes[n.receiver.name]
         k = @classes[n.receiver.name]
@@ -2698,7 +2702,8 @@ module Indus
       elsif n.name == :flatten! && args.empty? && n.receiver && !n.block then raise "flatten! as a value: its nil-or-self result needs in-place growth; use it as a statement or flatten" 
       elsif %i[sort! reverse! uniq! shuffle! compact!].include?(n.name) && args.empty? && n.receiver && !n.block # in place: compute, then write back into the same handle
         r = expr(n.receiver)
-        emit(:call, [demand(:__arr_replace), r, emit(:mcall, [n.name.to_s.chomp("!").to_sym, r])])
+        helper = %i[uniq! compact!].include?(n.name) ? :__arr_replace_if_shorter : :__arr_replace
+        emit(:call, [demand(helper), r, emit(:mcall, [n.name.to_s.chomp("!").to_sym, r])])
       elsif n.name == :each_with_index && args.empty? && n.receiver && !n.block # arr.each_with_index.map { |x, i| }; a hash: its pairs, indexed
         base = kind_of(n.receiver) == :hash ? hash_pairs(expr(n.receiver)) : expr(n.receiver)
         emit(:mcall, [:each_with_index_pairs, base])
@@ -2742,11 +2747,14 @@ module Indus
         if n.receiver.is_a?(Prism::LocalVariableReadNode) then shared?(n.receiver.name) ? write_shared(n.receiver.name, r) : @locals[lname(n.receiver.name)] = r
         elsif n.receiver.is_a?(Prism::InstanceVariableReadNode) then emit(:fld_set, [me_val, @klass.ivar(n.receiver.name), r]) end
         r
-      elsif n.name == :push && (n.receiver.is_a?(Prism::LocalVariableReadNode) || n.receiver.is_a?(Prism::InstanceVariableReadNode)) && !((k = kind_of(n.receiver)).is_a?(Symbol) && @classes[k])
-        a = expr(n.receiver); v = expr(args[0]); len = emit(:alen, [a])
-        r = emit(:aset, [a, len, v]) # may grow: rebind the home
-        if n.receiver.is_a?(Prism::LocalVariableReadNode) then shared?(n.receiver.name) ? write_shared(n.receiver.name, r) : @locals[lname(n.receiver.name)] = r
-        else emit(:fld_set, [me_val, @klass.ivar(n.receiver.name), r]) end
+      elsif n.name == :push && (n.receiver.is_a?(Prism::LocalVariableReadNode) || n.receiver.is_a?(Prism::InstanceVariableReadNode) || n.receiver.is_a?(Prism::ArrayNode)) && !((k = kind_of(n.receiver)).is_a?(Symbol) && @classes[k])
+        r = expr(n.receiver)
+        vals = args.map { expr(_1) } # evaluate every argument before the first append
+        vals.each { |v| r = emit(:aset, [r, emit(:alen, [r]), v]) }
+        unless vals.empty? # may grow: rebind the home once, including captured locals
+          if n.receiver.is_a?(Prism::LocalVariableReadNode) then shared?(n.receiver.name) ? write_shared(n.receiver.name, r) : @locals[lname(n.receiver.name)] = r
+          elsif n.receiver.is_a?(Prism::InstanceVariableReadNode) then emit(:fld_set, [me_val, @klass.ivar(n.receiver.name), r]) end
+        end
         r
       elsif n.name == :[] && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Array # Array[1, 2, 3]: the literal
         expr(Prism::ArrayNode.new(n.send(:source), 0, n.location, 0, args, nil, nil))
@@ -3008,8 +3016,9 @@ module Indus
         return n.name == :tap ? v : (r || v)
       end
       if %i[map! collect! select! reject! sort_by!].include?(n.name) && n.receiver && !@recv_value && kind_of(n.receiver) != :hash # in place: compute, then write back into the same handle
-        fresh = block_call(n.copy(name: n.name.to_s.chomp("!").to_sym), args)
-        return emit(:call, [demand(:__arr_replace), expr(n.receiver), fresh])
+        fresh = block_call(n.copy(name: n.name == :collect! ? :map : n.name.to_s.chomp("!").to_sym), args)
+        helper = %i[select! reject!].include?(n.name) ? :__arr_replace_if_shorter : :__arr_replace
+        return emit(:call, [demand(helper), expr(n.receiver), fresh])
       end
       # `(a..b).select { }`, `(a..b).reduce { }`, `n.times.map { }`: materialise the range, then iterate the array
       if n.receiver && !@recv_value && !%i[each map each_with_index times upto new open each_line sort_by min_by max_by sum count].include?(n.name)
@@ -3087,6 +3096,10 @@ module Indus
       if n.receiver && blk.is_a?(Prism::BlockNode) && !%i[each map].include?(n.name) && !(kind_of(n.receiver) == :hash && !@recv_value) # hashes: the pair-iteration block below
         mapped = ->(recv_node = n.receiver) { iterate_array_value(n.copy(name: :map), args, @recv_value || expr(recv_node)) }
         case n.name
+        when :fetch
+          params = blk.parameters&.parameters&.requireds&.map(&:name) || []
+          c = closure_value(params, free_locals(blk.body, params).select { |nm| @locals.key?(lname(nm)) }, blk.body&.body || [])
+          return emit(:call, [demand(:__arr_fetch_blk), @recv_value || expr(n.receiver), expr(args[0]), c])
         when :filter_map then return emit(:call, [demand(:__arr_compact), mapped.()])
         when :take_while, :drop_while, :index, :find_index, :one?
           arr = @recv_value || expr(n.receiver)
@@ -3133,12 +3146,18 @@ module Indus
       # pairs comes back as a hash, what yields a value stays a value
       if n.receiver && !@recv_value && (kind_of(n.receiver) == :hash || %i[each_key each_value each_pair transform_values transform_keys].include?(n.name)) && blk
         case n.name
+        when :sort
+          pairs = hash_pairs(expr(n.receiver))
+          params = blk.parameters&.parameters&.requireds&.map(&:name) || []
+          c = closure_value(params, free_locals(blk.body, params).select { |nm| @locals.key?(lname(nm)) }, blk.body&.body || [])
+          return emit(:call, [demand(:__arr_sort_cmp), pairs, c])
         when :find_all then return iterate_array_value(n.copy(name: :select), args, hash_pairs(expr(n.receiver))) # Enumerable#find_all on a Hash: an Array of pairs
         when :select, :filter, :reject, :filter!, :select!, :reject!, :keep_if, :delete_if
           r = n.copy(name: %i[reject reject! delete_if].include?(n.name) ? :reject : :select)
           res = emit(:call, [demand(:__pairs_to_hash), iterate_array_value(r, args, hash_pairs(expr(n.receiver)))])
           return res unless n.name.to_s.end_with?("!") || %i[keep_if delete_if].include?(n.name)
-          return emit(:call, [demand(:__hash_replace), expr(n.receiver), res]) # in place: rebuild the receiver's slots from the result
+          helper = %i[filter! select! reject!].include?(n.name) ? :__hash_replace_if_shorter : :__hash_replace
+          return emit(:call, [demand(helper), expr(n.receiver), res]) # in place: rebuild the receiver's slots from the result
         when :merge # h.merge(o) { |key, old, new| }: the block decides on a clash
           o = expr(args[0])
           params = blk.parameters&.parameters&.requireds&.map(&:name) || []
@@ -3177,6 +3196,12 @@ module Indus
         body = blk.body&.body || []
       end
       recv = n.receiver
+      if n.name == :map && recv.is_a?(Prism::CallNode) && recv.name == :each_with_index &&
+         recv.block.nil? && recv.arguments.nil? && kind_of(recv.receiver) == :array && params.size == 2
+        # Fuse the consumer: keep the original typed element, rather than boxing it
+        # into a heterogeneous pair and then destructuring it again.
+        return array_loop(expr(recv.receiver), :map_with_index, params, body)
+      end
       case n.name
       when :times then counted_loop(const(0), expr(recv), :lt, params, body)
       when :upto then counted_loop(expr(recv), expr(args[0]), :le, params, body)
@@ -3256,7 +3281,9 @@ module Indus
           return emit(:call, [demand(:__arr_take), sorted, expr(args[0])])
         end
         return emit(:call, [demand(n.name == :uniq ? :__arr_uniq_by : :"__arr_#{n.name}"), arr, keys])
-      when :keep_if then return block_call(n.copy(name: :select!), args) # keep_if is select!
+      when :keep_if # keep_if always returns self, unlike select!
+        fresh = block_call(n.copy(name: :select), args)
+        return emit(:call, [demand(:__arr_replace), expr(n.receiver), fresh])
       when :reduce, :inject # a fold: acc = body(acc, elem)
         arr = recv_val(recv)
         accv = :"fold#{@f.blocks.size}:v"
@@ -3340,7 +3367,7 @@ module Indus
         return @locals.delete(outv)
       when :sum, :count # accumulate the block's value / truthiness
         accv = :"acc#{@f.blocks.size}:v"
-        @locals[accv] = const(0)
+        @locals[accv] = n.name == :sum && args[0] ? expr(args[0]) : const(0)
         r = recv.is_a?(Prism::ParenthesesNode) ? recv.body.body.last : recv
         iter = ->(i, ps, pfx) { @locals[:"#{pfx}#{ps[0]}"] = i if ps[0]; @sum_target = [accv, n.name] }
         if r.is_a?(Prism::RangeNode) && !str_range?(r)
@@ -3608,18 +3635,18 @@ module Indus
 
     def array_loop(arr, kind, params, body)
       len = emit(:alen, [arr])
-      out = (emit(:anew, [len, (c = const(0); c.ty = :nil; c)])) if kind == :map
+      out = (emit(:anew, [len, (c = const(0); c.ty = :nil; c)])) if %i[map map_with_index].include?(kind)
       outv = :"map#{@f.blocks.size}:out"
       @locals[outv] = out if out
       counted_loop(const(0), len, :lt, params, body) do |i, ps, pfx|
         el = emit(:aget, [arr, i])
-        if kind == :each_with_index
+        if %i[each_with_index map_with_index].include?(kind)
           bind_elem([ps[0]], pfx, el)
           @locals[:"#{pfx}#{ps[1]}"] = i if ps[1]
         else
           bind_elem(ps, pfx, el)
         end
-        if kind == :map
+        if %i[map map_with_index].include?(kind)
           # the body's value is stored at the latch: wrap body so its last value is captured
           @map_target = [outv, i]
         end

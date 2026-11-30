@@ -172,6 +172,14 @@ module Indus
               same = pt[1].all? { |cn| @classes[cn] && (kind, payload = resolve(@classes[cn], mn, i.args.size - 2, allow_missing: true); kind == :call && payload.equal?(c)) }
               unless same then i.op = :mcall; i.args = [mn, *i.args[1..]]; bind(f, i); changed = true end
             end
+            if @settled && i.op == :call && i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_eql_p" &&
+               arr(lt = of(f, i.args[1])) && arr(rt = of(f, i.args[2])) &&
+               ([lt[1], rt[1]] == [:int, :float] || [lt[1], rt[1]] == [:float, :int])
+              i.args[0] = fn(:__arr_eql_unlike_numeric); i.ty = nil; i.bound_to = nil; changed = true
+            end
+            if @settled && i.op == :call && i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_sum" && of(f, i.args[1]) == [:arr, :float]
+              i.args[0] = fn(:__arr_sum_f); i.ty = nil; i.bound_to = nil; changed = true
+            end
             if i.op == :call && i.args[0].name == :__arr_inspect && of(f, i.args[1]) == :dyn # the array became a tagged value: inspect by tag
               i.args[0] = fn(:__dyn_inspect); changed = true
             end
@@ -546,7 +554,8 @@ module Indus
               # the settled round; containers and objects go as soon as their type is known
               if @settled && i.op == :call && i.args[0].name.to_s.start_with?("__arr_flatten") && !i.args[0].name.to_s.include?("nested") &&
                  (at = of(f, i.args[1])) && arr(at) && at[1] && at[1] != :dyn # the elements are known: no tag test, no recursion
-                i.args[0] = fn(arr(at[1]) ? :__arr_flatten_nested : :__arr_dup); i.ty = nil; i.bound_to = nil
+                nested = i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_flatten" ? :__arr_flatten_nested_all : :__arr_flatten_nested
+                i.args[0] = fn(arr(at[1]) ? nested : :__arr_dup); i.ty = nil; i.bound_to = nil
                 f.all.each { |u| u.ty = nil if (u.op == :phi ? u.args.map(&:last) : u.args).include?(i) } # what the old result shaped re-derives
                 changed = true
               end
