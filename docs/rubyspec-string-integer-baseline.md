@@ -15,7 +15,11 @@ excluded from the scored denominator: 1509 String examples and 406 Integer examp
 
 ## Classification limitation
 
-Do not interpret REJECT as a safe refusal count. The runner detects compiler
+This limitation applies to the recorded revision. The runner now classifies native
+execution failures, signals and timeouts as ERROR, covered by eight classifier tests.
+The counts above have not been rerun with that fix.
+
+Do not interpret the recorded REJECT count as a safe refusal count. The old runner detected compiler
 exceptions by a Ruby stack-frame pattern. Exceptions from executing native code
 through `Metal.run` match that pattern too. Of the reported REJECT rows, 388 String
 and 89 Integer rows cite `metal.rb` at `run`; these need runtime-error classification
@@ -36,5 +40,5 @@ RUBYSPEC_JOBS=2 tools/rubyspec/run-indus.sh build/rubyspec-ex-integer build/ruby
 ```
 
 Keep result manifests separate from any concurrent session's outputs. Runtime crashes
-and wrong answers take precedence over adding missing methods. Fix the classifier
-before publishing a refusal-versus-error comparison.
+and wrong answers take precedence over adding missing methods. Rerun with the corrected
+classifier before publishing a refusal-versus-error comparison.
