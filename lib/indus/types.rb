@@ -153,7 +153,8 @@ module Indus
               # a typed container entering a tagged slot it does not own (an element read out of
               # another container): the tag promises tagged elements, so a copy that has them goes
               # instead. Inserted here, during typing, so the copier is typed like any other call.
-              if dest == :dyn && (vt = of(f, v)).is_a?(Array) && %i[hval_at hkey_at aget hget apop].include?(v.op) &&
+              dyn_shaped = dest == :dyn || (arr(dest) && dest[1] == :dyn) || (hsh(dest) && dest[1] == :dyn && dest[2] == :dyn)
+              if dyn_shaped && (vt = of(f, v)).is_a?(Array) && %i[hval_at hkey_at aget hget apop fld_get gget].include?(v.op) &&
                  (arr(vt) && vt[1] && vt[1] != :dyn || hsh(vt) && vt[1] && (vt[1] != :dyn || vt[2] != :dyn))
                 cp = Inst.new(:call, [fn(arr(vt) ? :__box_elems_arr : :__box_elems_hash), v])
                 cp.ty = arr(vt) ? [:arr, :dyn] : [:hash, :dyn, :dyn]
@@ -692,6 +693,9 @@ module Indus
                 nt = [:hash, kt, vt]; cur = of(f, h)
                 if cur.nil? || join(cur, nt) != cur
                   h = h.args[0] while h.op == :hset
+                  if h.op == :call && h.args[0].is_a?(Func) && !prelude?(h.args[0]) && hsh(cur) && cur[1] && join(cur, nt)[1] != cur[1] && !h.args[0].returns_fresh
+                    raise "#{f.name}: a key of another kind stored into a Hash returned by #{h.args[0].name} (an element of its argument): the source would have to change representation; not supported"
+                  end
                   h.op == :param ? f.ptypes[f.params.index(h)] = join(cur, nt) : h.ty = join(cur, nt); changed = true
                 end
                 h = h.args[0] while h.op == :hset
@@ -1151,9 +1155,9 @@ module Indus
           return widen_elements_to_dyn(f, v.args[rp + 1], dest)
         end
         callee.rtype = nt # the callee's returned container: its stores box, through its own ret flow
-      when :hval_at, :hkey_at
-        return false # a value read out of a hash's own storage: relabelling it would promise tagged
-                     # elements the hash does not hold. The flow inserts a converting copy instead.
+      when :hval_at, :hkey_at, :fld_get, :gget
+        return false # a value read out of a hash's own storage / a field / a global: relabelling it would promise tagged
+                     # elements the container does not hold. The flow inserts a converting copy instead.
       else v.ty = nt
       end
       true
