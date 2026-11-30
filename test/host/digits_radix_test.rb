@@ -28,4 +28,18 @@ end
     end
   end
 end
-puts "digits: #{count} cases and 18 exceptions passed"
+[-1, -12345, -(10**20)].each do |n|
+  [-2, 0, 1, 2, 10].each do |base|
+    begin
+      __big_digits(__big_from_int(n), base)
+      abort "negative Bignum accepted"
+    rescue Math::DomainError
+    end
+    begin
+      __num_digits1(n, base)
+      abort "negative Integer accepted"
+    rescue Math::DomainError
+    end
+  end
+end
+puts "digits: #{count} cases and 48 exceptions passed"

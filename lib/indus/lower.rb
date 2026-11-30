@@ -976,13 +976,20 @@ module Indus
     # the handler block with the exception value; try_pop on the normal path.
     def rescue_modifier(n) = begin_expr(nil, stmts: [n.expression], rescues: [[[:StandardError], nil, [n.rescue_expression]]])
 
+    def exception_class_name(node)
+      return node.name if node.is_a?(Prism::ConstantReadNode) && @classes[node.name]
+      if node.is_a?(Prism::ConstantPathNode) && node.parent.is_a?(Prism::ConstantReadNode) && @classes[node.name] && @lexical_parent[node.name] == node.parent.name
+        node.name
+      end
+    end
+
     def begin_expr(n, stmts: nil, rescues: nil, ensure_body: nil)
       stmts ||= n.statements&.body || []
       unless rescues
         rescues = []
         r = n.rescue_clause
         while r
-          classes = r.exceptions.map { |c| c.is_a?(Prism::ConstantReadNode) ? c.name : raise("rescue needs a class name") }
+          classes = r.exceptions.map { |c| exception_class_name(c) || raise("rescue needs a class name") }
           classes = [:StandardError] if classes.empty?
           rescues << [classes, r.reference, r.statements&.body || []]; r = r.subsequent
         end
@@ -2677,7 +2684,7 @@ module Indus
       elsif n.name == :raise && n.receiver.nil?
         # raise "m" -> RuntimeError.new("m"); raise K, "m" -> K.new("m"); raise obj -> obj
         exc = if args.empty? then new_exception(:RuntimeError, [])
-              elsif args[0].is_a?(Prism::ConstantReadNode) && @classes[args[0].name] then new_exception(args[0].name, args[1..])
+              elsif (exception_name = exception_class_name(args[0])) then new_exception(exception_name, args[1..])
               elsif (k = kind_of(args[0])).is_a?(Symbol) && @classes[k] then expr(args[0]) # raise exc_object
               elsif k == :str || args[0].is_a?(Prism::StringNode) || args[0].is_a?(Prism::InterpolatedStringNode) then new_exception(:RuntimeError, [args[0]]) # raise "message"
               else expr(args[0]) end # raise x where x is a String or an exception object: decided by type (Types turns raise_any into raise of an object)
@@ -4568,7 +4575,7 @@ module Indus
       [node.receiver.name, node.arguments.arguments.first.unescaped.to_sym, obj]
     end
 
-    PRELUDE_CLASSES = %i[Exception StandardError RuntimeError ArgumentError TypeError NameError NoMethodError ZeroDivisionError IndexError KeyError StopIteration RangeError FloatDomainError IOError FrozenError NotImplementedError ScriptError NoMemoryError IndusThrow Set Regexp MatchData Struct Comparable Enumerable Encoding].freeze
+    PRELUDE_CLASSES = %i[Exception StandardError RuntimeError ArgumentError TypeError NameError NoMethodError ZeroDivisionError IndexError KeyError StopIteration RangeError FloatDomainError DomainError IOError FrozenError NotImplementedError ScriptError NoMemoryError IndusThrow Set Regexp MatchData Struct Comparable Enumerable Encoding].freeze
     def prelude_class?(k) = PRELUDE_CLASSES.include?(k.name) || k.name.to_s.start_with?("__")
 
     def has_const?(name) # Klass::X or a top-level X
