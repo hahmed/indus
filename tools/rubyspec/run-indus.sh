@@ -13,7 +13,7 @@ OUT="${2:-$DIR/results.tsv}"
 JOBS="${RUBYSPEC_JOBS:-4}"
 TDIR=$(mktemp -d /tmp/rubyspec-indus.XXXXXX)
 trap 'rm -rf "$TDIR"; pkill -9 -P $$ 2>/dev/null' EXIT
-INDUS="$(cd "$(dirname "$0")/../.." && pwd)/bin/indus"
+INDUS="${INDUS:-$(cd "$(dirname "$0")/../.." && pwd)/bin/indus}"
 classify_one() {
   local f="$1"; local bn; bn=$(basename "$f" .rb); local row="$TDIR/rows/$bn"
   local cr; cr=$(timeout -k 1 10 ruby --disable-gems "$f" 2>/dev/null | tail -1)
@@ -21,8 +21,8 @@ classify_one() {
   local run_out="$TDIR/out-$bn"; local err_out="$TDIR/err-$bn"
   INDUS_HEAP_MB=64 timeout -k 1 15 "$INDUS" "$f" > "$run_out" 2> "$err_out"; local rc=$?
   local last; last=$(tail -c 4096 "$run_out" | tail -1)
-  if ! grep -q "MSPEC-DONE\|MSPEC-FAIL" "$run_out" && grep -q "lib/indus/.*\.rb:[0-9]*:in" "$err_out"; then
-    # the compiler refused (a Ruby exception in the compiler): the reason is its message
+  if [ "$rc" -eq 1 ] && ! grep -q "MSPEC-DONE\|MSPEC-FAIL" "$run_out" && grep -q "lib/indus/.*\.rb:[0-9]*:in" "$err_out" && ! grep -q "lib/indus/metal\.rb:[0-9]*:in" "$err_out"; then
+    # Only a compiler exception is a refusal. Signals, timeouts and Metal.run failures are errors.
     local reason; reason=$(grep -m1 "lib/indus/.*\.rb:[0-9]*:in" "$err_out" | sed -E "s/^.*lib\/indus\/[a-z_]+\.rb:[0-9]+:in '[^']*': //; s/ \((RuntimeError|NoMethodError|KeyError|TypeError|ArgumentError)\)$//" | cut -c1-160)
     reason=${reason//$'\t'/ }
     printf '%s\tREJECT\t%s\n' "$bn" "${reason:-unknown}" > "$row"; rm -f "$run_out" "$err_out"; return

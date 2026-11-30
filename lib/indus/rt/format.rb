@@ -17,6 +17,7 @@ def __format(fmt, args)
       j = j + 1 while j < n && __ld8(fmt, j) >= 48 && __ld8(fmt, j) <= 57
       if j > i && j < n && __ld8(fmt, j) == 36
         pos = __str_to_i_base(fmt[i, j - i], 10) - 1
+        raise ArgumentError, "invalid index - 0$" if pos < 0
         i = j + 1
       end
       left = false; zero = false; plus = false; space = false; alt = false
@@ -31,6 +32,7 @@ def __format(fmt, args)
       end
       width = 0
       if i < n && __ld8(fmt, i) == 42 # *: the width comes from the arguments (negative: left-justify)
+        raise ArgumentError, "too few arguments" if ai >= args.length
         width = __dyn_to_int(args[ai])
         ai = ai + 1
         i = i + 1
@@ -47,19 +49,30 @@ def __format(fmt, args)
       if i < n && __ld8(fmt, i) == 46
         i = i + 1
         prec = 0
-        while i < n && __ld8(fmt, i) >= 48 && __ld8(fmt, i) <= 57
-          prec = prec * 10 + (__ld8(fmt, i) - 48)
+        if i < n && __ld8(fmt, i) == 42
+          raise ArgumentError, "too few arguments" if ai >= args.length
+          prec = __dyn_to_int(args[ai])
+          prec = -1 if prec < 0
+          ai = ai + 1
           i = i + 1
+        else
+          while i < n && __ld8(fmt, i) >= 48 && __ld8(fmt, i) <= 57
+            prec = prec * 10 + (__ld8(fmt, i) - 48)
+            i = i + 1
+          end
         end
       end
+      raise ArgumentError, "incomplete format specifier" if i >= n
       conv = __ld8(fmt, i)
       i = i + 1
       if conv == 37
         out = out + "%"
       else
         if pos >= 0
+          raise ArgumentError, "too few arguments" if pos >= args.length
           arg = args[pos]
         else
+          raise ArgumentError, "too few arguments" if ai >= args.length
           arg = args[ai]
           ai = ai + 1
         end
@@ -102,7 +115,7 @@ def __format(fmt, args)
         elsif conv == 99 # c: a codepoint, or the first character of a string
           body = __tag(arg) == 2 ? __str_chr(__dyn_to_s(arg)) : __utf8_encode(__dyn_to_int(arg))
         else
-          __trap
+          raise ArgumentError, "malformed format string"
         end
         pad = width - body.length
         if pad > 0
