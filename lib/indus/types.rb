@@ -1749,6 +1749,26 @@ module Indus
         end
         i.op = :call; i.args = [fn(t == :str ? :__str_spaceship : :__num_spaceship), recv, *args]; return
       end
+      return if %i[int float str bool sym].include?(t) && !@settled && @lower.user_family_defs&.include?(:"__nil_#{name}") && %i[phi param aget hget call].include?(recv.op) # a `class NilClass` def of this name exists: the receiver may still turn nullable -- wait
+      if t == :int? && !i.dyn_split && @lower.user_family_defs&.include?(:"__nil_#{name}") && (nf = prelude_method("nil", name, args.size)) # a nullable int calling a user `class NilClass` def: the sentinel decides
+        return unless @settled # (wait: the receiver may still narrow)
+        i.dyn_split = true
+        b = i.block; at = b.insts.index(i)
+        rest = b.insts[at..]; b.insts = b.insts[0...at]
+        nb = f.new_block(:isnil); ob = f.new_block(:notnil); jb = f.new_block(:niljoin)
+        jb.insts = rest; rest.each { _1.block = jb }
+        f.blocks.each { |bb| bb.phis.each { |p| p.args.map! { |(pred, x)| [pred.equal?(b) ? jb : pred, x] } } }
+        sentinel = Inst.new(:const, [INT_NIL]); sentinel.ty = :int; sentinel.block = b; b << sentinel
+        c = Inst.new(:cmp, [recv, sentinel], :eq); c.ty = :bool; c.block = b; b << c
+        b << Inst.new(:condbr, [c, nb, ob]).tap { _1.block = b }
+        z = Inst.new(:const, [0]); z.ty = :nil; z.block = nb; nb << z
+        nc = Inst.new(:call, [nf, z, *args]); nc.block = nb; nb << nc; nb << Inst.new(:br, [jb]).tap { _1.block = nb }
+        jb.insts.delete(i); i.block = ob; ob.insts << i; ob << Inst.new(:br, [jb]).tap { _1.block = ob }
+        i.args[1] = Inst.new(:nop, [recv]).tap { _1.ty = :int; _1.block = ob; ob.insts.insert(0, _1) } # the integer arm: a plain int
+        ph = jb.phi; ph.args = [[nb, nc], [ob, i]]
+        f.replace_uses(i, ph); ph.args = [[nb, nc], [ob, i]]
+        return
+      end
       t = :int if t == :int? # a nullable int used as a receiver: nil would have raised
       if name == :frozen? && args.empty? && t # no frozen bit: scalars are frozen, everything else reports false (freeze is accepted and does nothing)
         i.op = :const; i.args = [%i[int int? float sym nil bool].include?(t) ? 1 : 0]; i.ty = :bool; return

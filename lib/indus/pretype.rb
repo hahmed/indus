@@ -213,6 +213,8 @@ module Indus
            :delete, :squeeze, :center, :ljust, :rjust, :inspect, :join, :chr, :sub, :gsub, :slice, :insert, :prepend then :str
       when :to_f then :float
       when :+@, :-@, :dup, :clone, :freeze, :itself then recv # unary plus/minus and copies keep the kind
+      when :pack then :str
+      when :unpack, :bytes, :chars, :lines, :codepoints then [:array, nil]
       when :match then (recv == :str || n.receiver.is_a?(Prism::RegularExpressionNode) || recv == :Regexp) && !n.block ? :MatchData : nil
       when :new
         cname = n.receiver.is_a?(Prism::ConstantReadNode) || n.receiver.is_a?(Prism::ConstantPathNode) ? n.receiver.name : nil
