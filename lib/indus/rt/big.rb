@@ -453,6 +453,8 @@ def __big_pred(a) = __big_sub(a, [0, 1])
 def __big_succ(a) = __big_add(a, [0, 1])
 def __big_size(a) = ((__big_bits(a) + 63) / 64) * 8
 def __big_digits(a, base)
+  raise ArgumentError, "invalid radix " + base.to_s if base < 2
+  return [0] if __big_zero_p(a)
   out = []
   x = __big_abs(a)
   bb = __big_from_int(base)

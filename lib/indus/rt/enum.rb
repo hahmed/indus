@@ -1727,6 +1727,7 @@ end
 def __num_remainder(a, b) = a - b * (a.abs / b.abs) * (a < 0 ? -1 : 1) * (b < 0 ? -1 : 1)
 def __num_modulo(a, b) = a % b
 def __num_digits1(n, base)
+  raise ArgumentError, "invalid radix " + base.to_s if base < 2
   out = []
   return [0] if n == 0
   while n > 0
