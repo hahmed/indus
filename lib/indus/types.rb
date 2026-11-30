@@ -674,6 +674,14 @@ module Indus
                   f.all.each { |u| swap_operand(u, a, cp) unless u.equal?(cp) }
                 else
                   a.op == :param ? f.ptypes[f.params.index(a)] = join(cur, nt) : a.ty = join(cur, nt)
+                  if %i[aget hget hval_at].include?(a.op) && (pt = of(f, a.args[0])) # an array read out of a container (rows[i] << x): the parent's element type widens with it
+                    jt = join(cur, nt)
+                    npt = arr(pt) ? [:arr, join(pt[1], jt)] : hsh(pt) ? [:hash, pt[1], join(pt[2], jt)] : nil
+                    if npt && npt != pt
+                      pr = a.args[0]; pr = pr.args[0] while %i[aset hset].include?(pr.op)
+                      pr.op == :param ? f.ptypes[f.params.index(pr)] = npt : pr.ty = npt
+                    end
+                  end
                 end
                 changed = true
               end
@@ -687,6 +695,15 @@ module Indus
                   h.op == :param ? f.ptypes[f.params.index(h)] = join(cur, nt) : h.ty = join(cur, nt); changed = true
                 end
                 h = h.args[0] while h.op == :hset
+                if %i[hget hval_at aget].include?(h.op) && (pt = of(f, h.args[0])) # a hash read out of a container (root["a"]["b"] = v): the parent's element type widens with it
+                  jt = join(cur, nt)
+                  npt = arr(pt) ? [:arr, join(pt[1], jt)] : hsh(pt) ? [:hash, pt[1], join(pt[2], jt)] : nil
+                  if npt && npt != pt
+                    pr = h.args[0]; pr = pr.args[0] while %i[aset hset].include?(pr.op)
+                    pr.op == :param ? f.ptypes[f.params.index(pr)] = npt : pr.ty = npt
+                    changed = true
+                  end
+                end
                 if h.op == :fld_get && (k = of(f, h.args[0])) && !poly?(k) && @classes[k] && (it = @ivars[k][h.args[1]]) != (jt = join(it, join(cur, nt))) # the field's hash widens too: the read is recomputed from the table each round
                   @ivars[k][h.args[1]] = jt; changed = true
                 end
