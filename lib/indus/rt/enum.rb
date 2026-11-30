@@ -1985,24 +1985,34 @@ def __num_div(a, b) = (a / b).floor
 def __num_gcdlcm(a, b) = [__num_gcd(a, b), __num_lcm(a, b)]
 def __num_coerce(a, b) = [b, a]
 
-# bsearch (find-minimum mode): the first element for which the block is truthy; the block answers true/false (or nil)
+# Boolean results find the first true; numeric results find any zero.
 def __arr_bsearch_fn(a, pred)
-  lo = 0
-  hi = a.length
-  while lo < hi
-    mid = (lo + hi) / 2
-    if pred.call(a[mid]) then hi = mid else lo = mid + 1 end
-  end
-  lo < a.length ? a[lo] : nil
+  index = __arr_bsearch_index_fn(a, pred)
+  index.nil? ? nil : a[index]
 end
 def __arr_bsearch_index_fn(a, pred)
   lo = 0
   hi = a.length
+  found = nil
   while lo < hi
     mid = (lo + hi) / 2
-    if pred.call(a[mid]) then hi = mid else lo = mid + 1 end
+    value = __to_dyn(pred.call(a[mid]))
+    if __same(value, 0) || __tag(value) == 10
+      if __dyn_truthy(value)
+        found = mid
+        hi = mid
+      else
+        lo = mid + 1
+      end
+    elsif __dyn_numeric(value)
+      number = __dyn_num(value)
+      return mid if number == 0.0
+      if number > 0.0 then lo = mid + 1 else hi = mid end
+    else
+      raise TypeError, "bsearch block must return numeric, true, false, or nil"
+    end
   end
-  lo < a.length ? lo : nil
+  found
 end
 
 def __hash_assoc(h, k) = __hkey_p(h, k) ? [k, h[k]] : nil
