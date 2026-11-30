@@ -62,7 +62,7 @@ module Indus
     def self.provisional?(f, v)
       t = of(f, v)
       return true unless t
-      return false if @settled || t == :dyn
+      return false if (@settled && @settled_epoch == @discovery_epoch) || t == :dyn
       !STABLE_TYPE_PRODUCERS.include?(v.op)
     end
 
@@ -89,9 +89,26 @@ module Indus
     # a prelude function by name: lowered on first use, typed in the current fixpoint
     def self.fn(name)
       f = @lower.demand(name)
-      @lower.lowered_late!.each { |g| g.ptypes ||= Array.new(g.params.size); Passes.trivial_phis(g); @funcs_live << g unless @funcs_live.include?(g) }
+      discovered = false
+      @lower.lowered_late!.each do |g|
+        g.ptypes ||= Array.new(g.params.size)
+        Passes.trivial_phis(g)
+        unless @funcs_live.include?(g)
+          @funcs_live << g
+          discovered = true
+        end
+      end
+      invalidate_settlement! if discovered
       f
     end
+
+    def self.invalidate_settlement!
+      @discovery_epoch = (@discovery_epoch || 0) + 1
+      @settled = false
+      @settled_epoch = nil
+      @no_defer = false
+    end
+
     def self.fnq(name) = @lower.funcs.key?(name) ? fn(name) : nil
     # a snapshot of the program-wide tables, to detect a seam widening a type
     # that compiled code already relies on
@@ -100,6 +117,7 @@ module Indus
 
     def self.run(funcs, classes, lower = nil)
       @classes = classes; @lower = lower || @lower
+      @discovery_epoch = 0; @settled_epoch = nil; @settled = false
       # program-wide state; the resident compiler re-runs inference for one
       # function against the tables the whole program built
       @ivars ||= Hash.new { |h, k| h[k] = {} } # class name -> ivar index -> type
@@ -114,6 +132,7 @@ module Indus
       rounds = 0
       loop do
         changed = false
+        discovery_epoch = @discovery_epoch
         @phi_users_cache = {} # per round: rewrites move users
         if ENV["PDBG"] && rounds > 395
           sig = funcs.flat_map { |g| g.all.map { |i| "#{g.name}:#{i}=#{i.op}:#{i.ty.inspect}" } }
@@ -767,11 +786,12 @@ module Indus
             end
           end
         end
+        changed = true if @discovery_epoch != discovery_epoch
         unless changed
           if !@no_defer then @no_defer = true; changed = true; next end # a round with deferrals released (a container typed only through a deferred call)
           if !@settled && !@promoted && promote_geometric(funcs) then @promoted = true; changed = true; next end
           break if @settled # second convergence: prints resolved and types stable
-          @settled = true; changed = true # one more round with the by-type rewrites enabled
+          @settled = true; @settled_epoch = @discovery_epoch; changed = true # commit only against this discovered graph
           zero_checks(funcs)
         end
       end

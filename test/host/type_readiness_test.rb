@@ -38,5 +38,22 @@ types.assume_type(function, rewrite, value)
 value.ty[1][1] << :Second
 check.call(rewrite.assumed == [value, [:exact, [:arr, [:poly, [:First]]]]])
 
+function.ptypes = [:float]
+types.instance_variable_set(:@discovery_epoch, 3)
+types.instance_variable_set(:@settled_epoch, 3)
+types.instance_variable_set(:@settled, true)
+check.call(!types.provisional?(function, parameter))
+types.invalidate_settlement!
+check.call(types.instance_variable_get(:@discovery_epoch) == 4)
+check.call(types.instance_variable_get(:@settled) == false)
+check.call(types.instance_variable_get(:@settled_epoch).nil?)
+check.call(types.provisional?(function, parameter))
+# A stale settled flag cannot certify a newer discovered graph.
+types.instance_variable_set(:@settled, true)
+types.instance_variable_set(:@settled_epoch, 3)
+check.call(types.provisional?(function, parameter))
+types.instance_variable_set(:@settled_epoch, 4)
+check.call(!types.provisional?(function, parameter))
+
 types.instance_variable_set(:@settled, false)
 puts "type readiness: #{checks} checks passed"
