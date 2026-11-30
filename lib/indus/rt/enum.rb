@@ -609,8 +609,8 @@ end
 def __num_lcm(a, b) = a == 0 || b == 0 ? 0 : __num_abs(a * b) / __num_gcd(a, b)
 
 def __num_digits(n)
+  raise Math::DomainError, "out of domain" if n < 0
   out = []
-  n = 0 - n if n < 0
   if n == 0
     out.push(0)
   end
@@ -1301,8 +1301,8 @@ def __num_isqrt(n)
 end
 
 def __num_digits(n)
+  raise Math::DomainError, "out of domain" if n < 0
   out = []
-  n = 0 - n if n < 0
   return [0] if n == 0
   while n > 0
     out.push(n % 10)
@@ -1754,6 +1754,8 @@ end
 def __num_remainder(a, b) = a - b * (a.abs / b.abs) * (a < 0 ? -1 : 1) * (b < 0 ? -1 : 1)
 def __num_modulo(a, b) = a % b
 def __num_digits1(n, base)
+  raise Math::DomainError, "out of domain" if n < 0
+  raise ArgumentError, "invalid radix " + base.to_s if base < 2
   out = []
   return [0] if n == 0
   while n > 0
