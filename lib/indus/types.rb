@@ -55,6 +55,22 @@ module Indus
     def self.poly?(t) = t.is_a?(Array) && t[0] == :poly
     def self.prelude?(f) = f.name.to_s.start_with?("__") && !f.name.to_s.start_with?("__lambda") # the runtime's functions (not a user's closure)
     def self.of(f, v) = v.op == :param ? f.ptypes[f.params.index(v)] : v.ty
+
+    # Readiness for irreversible representation choices, not ordinary inference.
+    # A known type alone is not proof: calls, fields, elements and phis may widen.
+    STABLE_TYPE_PRODUCERS = %i[const fconst sconst sconst_ro itof].freeze
+    def self.provisional?(f, v)
+      t = of(f, v)
+      return true unless t
+      return false if @settled || t == :dyn
+      !STABLE_TYPE_PRODUCERS.include?(v.op)
+    end
+
+    def self.assume_type(f, i, v)
+      t = of(f, v)
+      snapshot = t.is_a?(Array) ? Marshal.load(Marshal.dump(t)) : t
+      i.assumed = [v, [:exact, snapshot]]
+    end
     def self.arr(t) = t.is_a?(Array) && t[0] == :arr
     # Bignum: an int array ([sign, limbs...], lib/indus/rt/big.rb) marked so that operators
     # and printing go to __big_*. Array-shaped for everything the prelude does to it.
@@ -235,7 +251,7 @@ module Indus
               i.op = :aset; i.args = [i.args[0], len, i.args[1]]; changed = true
             end
             dsend(f, i) if i.op == :dsend
-            float_print(f, i) if %i[puts_v p_v print_v].include?(i.op) && of(f, i.args[0]) == :float && (@settled || i.args[0].op == :fconst || i.args[0].op == :itof) # a float that may still widen to dyn (an element, a sum of elements): wait
+            float_print(f, i) if %i[puts_v p_v print_v].include?(i.op) && of(f, i.args[0]) == :float && !provisional?(f, i.args[0]) # inferred values wait; explicit stable producers may commit early
             if %i[puts_v p_v print_v to_s inspect_v].include?(i.op) && big?(of(f, i.args[0])) # Bignum prints through the prelude (p/inspect: the digits, unquoted)
               c = Inst.new(:call, [fn(:__big_to_s), i.args[0]]); c.ty = :str; c.block = i.block
               i.block.insts.insert(i.block.insts.index(i), c)
@@ -566,7 +582,15 @@ module Indus
                 f.all.each { |u| u.ty = nil if (u.op == :phi ? u.args.map(&:last) : u.args).include?(i) } # what the old result shaped re-derives
                 changed = true
               end
-              inspect_v(f, i) if i.op == :inspect_v && (t = of(f, i.args[0])) && (@settled || ((classes_of(t) || t == :dyn) && t != :nil))
+              if i.op == :inspect_v && !provisional?(f, i.args[0])
+                operand = i.args[0]
+                inspect_v(f, i)
+                unless i.op == :inspect_v
+                  if arr(of(f, operand)) then i.assumed = [operand, :arr]
+                  elsif hsh(of(f, operand)) then i.assumed = [operand, :hash]
+                  else assume_type(f, i, operand) end
+                end
+              end
             end
             index(f, i) if i.op == :idx || i.op == :idx_set
             if standalone && (i.op == :libm || i.op == :pow && i.args.any? { of(f, _1) == :float }) # no libc: the Ruby libm
@@ -778,7 +802,7 @@ module Indus
           v, kind = a; t = of(f, v)
           t = t[1] if cell?(t) # the operand became a cell holding the container (reads go through cell_get now)
           cur = i.args[0]; ct = cur.is_a?(Inst) ? of(f, cur) : nil # the receiver as it is now: an unbox may have been inserted since
-          ok = case kind when :arr then arr(t) || arr(ct) when :hash then hsh(t) || hsh(ct) when :str then t == :str || ct == :str else true end
+          ok = case kind when :arr then arr(t) || arr(ct) when :hash then hsh(t) || hsh(ct) when :str then t == :str || ct == :str when Array then kind[0] == :exact && t == kind[1] else true end
           raise "type moved after the by-type rewrite of #{i.op} in #{f.name}: assumed #{kind}, now #{t.inspect} (compiler bug: a rewrite fired on a provisional type)" unless ok
         end
       end
@@ -944,6 +968,7 @@ module Indus
     # puts/p/print of a Float: format with the prelude's __float_to_s (a call,
     # typed by this same fixpoint), then print the string
     def self.float_print(f, i)
+      assume_type(f, i, i.args[0])
       fts = fn(:__float_to_s)
       c = Inst.new(:call, [fts, i.args[0]]); c.block = i.block
       i.block.insts.insert(i.block.insts.index(i), c)
