@@ -10,3 +10,7 @@ def empty_value
   ()
 end
 p(empty_value)
+p(().to_a)
+p(Array(()))
+p(().to_i)
+p(().to_f)

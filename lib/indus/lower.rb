@@ -2273,7 +2273,7 @@ module Indus
       elsif n.name == :Array && n.receiver.nil? && args.size == 1 # Array(x): nil -> [], an array itself, a range its elements, a scalar wrapped
         a = args[0]
         if a.is_a?(Prism::NilNode) then emit(:anew, [const(0), (c = const(0); c.ty = :nil; c)])
-        elsif a.is_a?(Prism::RangeNode) || a.is_a?(Prism::ParenthesesNode) && a.body.body.last.is_a?(Prism::RangeNode) then range_array(a.is_a?(Prism::ParenthesesNode) ? a.body.body.last : a)
+        elsif a.is_a?(Prism::RangeNode) || a.is_a?(Prism::ParenthesesNode) && a.body&.body&.last.is_a?(Prism::RangeNode) then range_array(a.is_a?(Prism::ParenthesesNode) ? a.body&.body&.last : a)
         elsif a.is_a?(Prism::ArrayNode) || kind_of(a) == :array then expr(a)
         elsif a.is_a?(Prism::HashNode) || kind_of(a) == :hash then emit(:mcall, [:to_a, expr(a)]) # Array(hash): its pairs
         else expr(Prism::ArrayNode.new(a.send(:source), 0, a.location, 0, [a], nil, nil)) end
@@ -2441,7 +2441,7 @@ module Indus
       elsif n.name == :to_s && args.empty? && n.receiver.nil? then raise "to_s with no receiver outside a class defining it"
       elsif n.name == :to_s && args.empty? then to_s(expr(n.receiver))
       elsif n.name == :+@ && args.empty? then expr(n.receiver) # +"" : literals are already fresh copies
-      elsif n.name == :cover? && args.size == 1 && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body.body.last : n.receiver).is_a?(Prism::RangeNode)
+      elsif n.name == :cover? && args.size == 1 && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body&.body&.last : n.receiver).is_a?(Prism::RangeNode)
         v = expr(args[0]) # (a..b).cover?(x) / include?: the comparison, no array
         lo = emit(:cmp, [v, expr(r.left)], :ge)
         hi = emit(:cmp, [v, expr(r.right)], r.exclude_end? ? :lt : :le)
@@ -2490,7 +2490,7 @@ module Indus
         end
       elsif n.name == :first && args.size == 1 && n.receiver.is_a?(Prism::CallNode) && n.receiver.name == :cycle && n.receiver.arguments.nil? && n.receiver.receiver
         emit(:call, [demand(:__arr_cycle_first), expr(n.receiver.receiver), expr(args[0])]) # xs.cycle.first(n): the only finite view of a cycle
-      elsif n.name == :step && args.size == 1 && n.receiver.is_a?(Prism::ParenthesesNode) && n.receiver.body.body.last.is_a?(Prism::RangeNode) # (a..b).step(n)
+      elsif n.name == :step && args.size == 1 && n.receiver.is_a?(Prism::ParenthesesNode) && n.receiver.body&.body&.last.is_a?(Prism::RangeNode) # (a..b).step(n)
         rg = n.receiver.body.body.last
         hi = rg.exclude_end? ? emit(:sub, [expr(rg.right), const(1)]) : expr(rg.right)
         emit(:call, [demand(:__num_step_to), expr(rg.left), hi, expr(args[0])])
@@ -2660,7 +2660,7 @@ module Indus
         emit(:call, [demand(:__file_delete), expr(args[0])])
       elsif n.name == :clock_gettime && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Process
         emit(:clock, [])                 # Process.clock_gettime(any clock): monotonic seconds as a Float
-      elsif n.name == :round && args.empty? && n.receiver && (kind_of(n.receiver) == :float || n.receiver.is_a?(Prism::FloatNode) || n.receiver.is_a?(Prism::ParenthesesNode) && kind_of(n.receiver.body.body.last) == :float)
+      elsif n.name == :round && args.empty? && n.receiver && (kind_of(n.receiver) == :float || n.receiver.is_a?(Prism::FloatNode) || n.receiver.is_a?(Prism::ParenthesesNode) && kind_of(n.receiver.body&.body&.last) == :float)
         emit(:call, [demand(:__float_round0), expr(n.receiver)])
       elsif %i[floor ceil truncate].include?(n.name) && args.size == 1 && n.receiver && (kind_of(n.receiver) == :float || n.receiver.is_a?(Prism::FloatNode))
         if args[0].is_a?(Prism::IntegerNode) && args[0].value <= 0 # x.floor(0) / x.ceil(-2): an Integer
@@ -2673,7 +2673,7 @@ module Indus
       elsif n.name == :divmod && args.size == 1 && n.receiver && (kind_of(n.receiver) == :float || n.receiver.is_a?(Prism::FloatNode) || kind_of(args[0]) == :float)
         emit(:call, [demand(:__float_divmod), expr(n.receiver), expr(args[0])])
       elsif n.name == :round && args.size == 1 && n.receiver
-        if kind_of(n.receiver) == :int || n.receiver.is_a?(Prism::IntegerNode) || n.receiver.is_a?(Prism::ParenthesesNode) && n.receiver.body.body.last.is_a?(Prism::IntegerNode)
+        if kind_of(n.receiver) == :int || n.receiver.is_a?(Prism::IntegerNode) || n.receiver.is_a?(Prism::ParenthesesNode) && n.receiver.body&.body&.last.is_a?(Prism::IntegerNode)
           emit(:call, [demand(:__num_round_int), expr(n.receiver), expr(args[0])]) # Integer#round(-n): tens, hundreds
         elsif args[0].is_a?(Prism::IntegerNode) && args[0].value == 0 # x.round(0) is an Integer in Ruby
           emit(:call, [demand(:__float_round0), expr(n.receiver)])
@@ -2723,7 +2723,7 @@ module Indus
         emit(:call, [demand(:__str_upto), expr(n.receiver), expr(args[0])])
       elsif %i[upto downto].include?(n.name) && args.size == 1 && n.receiver && !n.block # 1.upto(3).to_a, 10.downto(7).to_a
         emit(:call, [demand(n.name == :upto ? :__num_upto_a : :__num_downto_a), expr(n.receiver), expr(args[0])])
-      elsif n.name == :=== && args.size == 1 && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body.body.last : n.receiver).is_a?(Prism::RangeNode)
+      elsif n.name == :=== && args.size == 1 && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body&.body&.last : n.receiver).is_a?(Prism::RangeNode)
         expr(n.copy(name: :cover?)) # (1..10) === x
       elsif n.name == :each_char && args.empty? && n.receiver && !n.block then emit(:mcall, [:chars, expr(n.receiver)]) # "ab".each_char.to_a
       elsif n.name == :to_a && args.empty? && n.receiver && (k = kind_of(n.receiver)) == :array then expr(n.receiver)
@@ -2735,9 +2735,9 @@ module Indus
         counted_loop(args.size == 2 ? const(0) : const(1), emit(:alen, [arr]), :lt, [], []) { |i, _ps, _pfx| @locals[accv] = emit(op, [@locals[accv], emit(:aget, [arr, i])]) }
         @locals.delete(accv)
       elsif n.name == :pop && args.empty? && n.receiver then emit(:apop, [expr(n.receiver)])
-      elsif n.name == :to_a && args.empty? && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body.body.last : n.receiver).is_a?(Prism::RangeNode) && str_range?(r)
+      elsif n.name == :to_a && args.empty? && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body&.body&.last : n.receiver).is_a?(Prism::RangeNode) && str_range?(r)
         range_array(r)
-      elsif n.name == :to_a && args.empty? && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body.body.last : n.receiver).is_a?(Prism::RangeNode)
+      elsif n.name == :to_a && args.empty? && (r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body&.body&.last : n.receiver).is_a?(Prism::RangeNode)
         lo = expr(r.left); hi = expr(r.right); hi = emit(:add, [hi, const(1)]) unless r.exclude_end?
         len = emit(:sub, [hi, lo]); arr = emit(:anew, [len, const(0)])
         outv = :"toa#{@f.blocks.size}:out"; @locals[outv] = arr
@@ -3029,7 +3029,7 @@ module Indus
       end
       # `(a..b).select { }`, `(a..b).reduce { }`, `n.times.map { }`: materialise the range, then iterate the array
       if n.receiver && !@recv_value && !%i[each map each_with_index times upto new open each_line sort_by min_by max_by sum count].include?(n.name)
-        r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body.body.last : n.receiver
+        r = n.receiver.is_a?(Prism::ParenthesesNode) ? n.receiver.body&.body&.last : n.receiver
         if r.is_a?(Prism::RangeNode) || times_enum?(r)
           arr = range_array(r)
           return iterate_array_value(n, args, arr)
@@ -3375,7 +3375,7 @@ module Indus
       when :sum, :count # accumulate the block's value / truthiness
         accv = :"acc#{@f.blocks.size}:v"
         @locals[accv] = n.name == :sum && args[0] ? expr(args[0]) : const(0)
-        r = recv.is_a?(Prism::ParenthesesNode) ? recv.body.body.last : recv
+        r = recv.is_a?(Prism::ParenthesesNode) ? recv.body&.body&.last : recv
         iter = ->(i, ps, pfx) { @locals[:"#{pfx}#{ps[0]}"] = i if ps[0]; @sum_target = [accv, n.name] }
         if r.is_a?(Prism::RangeNode) && !str_range?(r)
           counted_loop(expr(r.left), expr(r.right), r.exclude_end? ? :lt : :le, params, body, &iter)
@@ -3385,7 +3385,7 @@ module Indus
         end
         return @locals.delete(accv)
       when :each, :map, :each_with_index, :each_pair
-        r = recv.is_a?(Prism::ParenthesesNode) ? recv.body.body.last : recv
+        r = recv.is_a?(Prism::ParenthesesNode) ? recv.body&.body&.last : recv
         if @recv_value then return array_loop(@recv_value, n.name == :each_pair ? :each : n.name, params, body) end
         return iterate_array_value(n, args, range_array(r)) if str_range?(r)
         if r.is_a?(Prism::RangeNode)
