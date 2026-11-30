@@ -2257,7 +2257,7 @@ module Indus
         emit(:print_v, [expr(args[0])])   # no newline
       elsif n.name == :Integer && n.receiver.nil? && args.size == 1
         r = emit(:to_i, [expr(args[0])]); r.strict = true; r # Integer("junk") raises ArgumentError (Types: a String goes to __kernel_integer)
-      elsif n.name == :Integer && n.receiver.nil? && args.size == 2 then expr(n.copy(name: :to_i, receiver: args[0], arguments: n.arguments.copy(arguments: [args[1]]))) # Integer("1f", 16)
+      elsif n.name == :Integer && n.receiver.nil? && args.size == 2 then emit(:call, [demand(:__kernel_integer_base), expr(args[0]), expr(args[1])]) # strict parsing, unlike String#to_i
       elsif n.name == :Float && n.receiver.nil? && args.size == 1 then emit(:to_f, [expr(args[0])])
       elsif n.name == :String && n.receiver.nil? && args.size == 1 then to_s(expr(args[0]))
       elsif n.name == :Array && n.receiver.nil? && args.size == 1 # Array(x): nil -> [], an array itself, a range its elements, a scalar wrapped

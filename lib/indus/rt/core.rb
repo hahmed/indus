@@ -827,15 +827,17 @@ def __str_byteslice(s, start, len)
   s[start, len]
 end
 
-# String#sum: the byte sum (mod 2**16 in Ruby's default; callers here reduce it further)
-def __str_sum(s)
+# String#sum: optionally keep only the requested number of low bits.
+def __str_sum(s) = __str_sum1(s, 16)
+def __str_sum1(s, bits)
   t = 0
   i = 0
-  while i < s.length
+  while i < s.bytesize
     t = t + __ld8(s, i)
     i = i + 1
   end
-  t % 65536
+  return t if bits <= 0 || bits >= 63
+  t & ((1 << bits) - 1)
 end
 
 # v << x on a dynamic receiver: an Array grows in place; a String yields the appended string (its home takes the result)
@@ -1645,21 +1647,31 @@ def __ivar_overflow(sym)
 end
 
 # Kernel#Integer(str): strict -- optional sign, 0x/0b/0o prefixes, underscores between digits; anything else is ArgumentError
-def __kernel_integer(s)
-  s = s.strip
+def __kernel_integer(s) = __kernel_integer_base(s, 0)
+
+def __kernel_integer_base(input, radix)
+  raise ArgumentError, "invalid radix " + radix.to_s unless radix == 0 || (radix >= 2 && radix <= 36)
+  s = input.strip
   i = 0
   neg = false
   if i < s.length && (s[i] == "-" || s[i] == "+")
     neg = s[i] == "-"
     i = i + 1
   end
-  base = 10
+  base = radix == 0 ? 10 : radix
   if i + 1 < s.length && s[i] == "0"
     c = s[i + 1]
-    if c == "x" || c == "X" then base = 16; i = i + 2
-    elsif c == "b" || c == "B" then base = 2; i = i + 2
-    elsif c == "o" || c == "O" then base = 8; i = i + 2
-    elsif c != "_" then base = 8; i = i + 1
+    prefix = 0
+    if c == "x" || c == "X" then prefix = 16
+    elsif c == "b" || c == "B" then prefix = 2
+    elsif c == "o" || c == "O" then prefix = 8
+    elsif c == "d" || c == "D" then prefix = 10
+    end
+    if prefix != 0 && (radix == 0 || radix == prefix)
+      base = prefix
+      i = i + 2
+    elsif radix == 0
+      base = 8
     end
   end
   raise ArgumentError, "invalid value for Integer(): " + s.inspect if i >= s.length
