@@ -520,7 +520,15 @@ module Indus
           src = c.send(:source); loc = c.location
           Prism::DefNode.new(src, 0, loc, 0, :"__const_#{cn}", loc, nil, nil, Prism::StatementsNode.new(src, 0, loc, 0, [Prism::ConstantReadNode.new(src, 0, loc, 0, cn)]), [], loc, nil, nil, nil, nil, nil)
         end
-        register_class_body(k, (c.body&.body || []) + readers, methods)
+        # def __grow_x(v) = @x = v for every attr_reader/attr_accessor x: `obj.x << v` on an unknown receiver writes the grown handle back through it
+        growers = (c.body&.body || []).grep(Prism::CallNode).select { |st| %i[attr_reader attr_accessor].include?(st.name) && st.receiver.nil? && st.arguments }.flat_map do |st|
+          st.arguments.arguments.select { _1.is_a?(Prism::SymbolNode) }.map do |a|
+            src = c.send(:source); loc = c.location; nm = a.unescaped
+            ps = Prism::ParametersNode.new(src, 0, loc, 0, [Prism::RequiredParameterNode.new(src, 0, loc, 0, :v)], [], nil, [], [], nil, nil)
+            Prism::DefNode.new(src, 0, loc, 0, :"__grow_#{nm}", loc, nil, ps, Prism::StatementsNode.new(src, 0, loc, 0, [Prism::InstanceVariableWriteNode.new(src, 0, loc, 0, :"@#{nm}", loc, Prism::LocalVariableReadNode.new(src, 0, loc, 0, :v, 0), loc)]), [:v], loc, nil, nil, nil, nil, nil)
+          end
+        end
+        register_class_body(k, (c.body&.body || []) + readers + growers, methods)
       end
       # a class reflecting on its ivars with a name computed at run time (instance_variable_get(iv), instance_variable_set("@#{k}", v)):
       # every field is dyn-typed and the class gets a run-time name table (symbol id -> field index). Its fields: the ones its
@@ -1245,7 +1253,7 @@ module Indus
         return :hash if n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Hash
         if n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode)
           n.receiver.name == :Array ? :array : (@classes[n.receiver.name] ? n.receiver.name : nil)
-        elsif %i[map keys to_a].include?(n.name) then :array
+        elsif %i[map keys to_a].include?(n.name) then (n.block.is_a?(Prism::BlockNode) && @pre&.breaks_with_value?(n.block.body) ? nil : :array) # a `break v` block: v or the array
         elsif n.name == :to_s then :str
         end
       end
@@ -1593,7 +1601,7 @@ module Indus
         emit(:br, [@loop[:exit]])
         @cur = @f.new_block(:dead); const(0)
       when Prism::ReturnNode
-        v = n.arguments ? expr(jump_value(n.arguments.arguments)) : const(0)
+        v = n.arguments ? expr(jump_value(n.arguments.arguments)) : nil_const # a bare return: nil
         if @ret_exit # returning from an inlined callee: jump to its exit with the value
           @ret_exit[:arms] << [@cur, @locals.dup, v]
           emit(:br, [@ret_exit[:block]])
@@ -1612,6 +1620,12 @@ module Indus
           @loop[:nexts] << [@cur, @locals.dup] if @loop[:nexts]
           emit(:br, [@loop[:head]])
           @cur = @f.new_block(:dead); return const(0)
+        end
+        if (mt = @loop[:map_target]) && @locals[mt[0]] # next v in a map body: v is this iteration's element (nil when bare)
+          v = n.arguments ? expr(jump_value(n.arguments.arguments)) : nil_const
+          @locals[mt[0]] = emit(:aset, [@locals[mt[0]], mt[1], v])
+        elsif (ft = @loop[:fold_target]) && n.arguments # next v in a reduce body: v is the next accumulator
+          @locals[ft] = expr(jump_value(n.arguments.arguments))
         end
         @loop[:nexts] << [@cur, @locals.dup]
         emit(:br, [@loop[:next]])
@@ -2142,6 +2156,17 @@ module Indus
             idx_set_value(root.receiver, root.arguments.arguments[0], r)
           elsif root.receiver.nil? && @owner # the class object's ivar behind a class-level reader
             emit(:gset, [:"#{@owner}@#{root.name}", r])
+          elsif root.receiver && root.arguments.nil? # obj.attr << v: the grown handle goes back through the writer (a reader-only attribute: the slot itself)
+            rk = (kd = kind_of(root.receiver)).is_a?(Symbol) ? @classes[kd] : nil
+            if rk && (rk.find_writer(:"#{root.name}=") || rk.find_method(:"#{root.name}="))
+              emit(:mcall, [:"#{root.name}=", expr(root.receiver), r])
+            elsif rk && (ix = rk.ivars.index(:"@#{root.name}")) && rk.find_reader(root.name)
+              emit(:fld_set, [expr(root.receiver), ix, r])
+            elsif rk.nil? # the receiver's class is not known here: Types dispatches the writer, or the reader's own slot (a synthesized writer)
+              emit(:mcall, [:"__grow_#{root.name}", expr(root.receiver), r])
+            else
+              raise "`<<` on #{root.name}: the grown container cannot be written back (no writer on #{kd.inspect})"
+            end
           end
         when Prism::ConstantReadNode, Prism::GlobalVariableReadNode, Prism::ClassVariableReadNode then emit(:gset, [root.name, r])
         end
@@ -2225,7 +2250,10 @@ module Indus
         end
         r
       elsif n.name == :p && n.receiver.nil? && args.size > 1 # p a, b: every argument evaluated, then one line each
-        vals = args.map { |a| inline_inspect?(a) ? [:str, inspect_str(a)] : class_valued?(a) ? [:puts, expr(a)] : [:p, expr(a)] }
+        vals = args.map do |a| # inspect only after every argument's effects; constant names have no effects
+          if (a.is_a?(Prism::ConstantReadNode) || a.is_a?(Prism::ArrayNode) && a.elements.all? { _1.is_a?(Prism::NilNode) }) && inline_inspect?(a) then [:str, inspect_str(a)]
+          else [class_valued?(a) ? :puts : :p, expr(a)] end
+        end
         vals.each { |(k, v)| emit(k == :str ? :puts_str : k == :puts ? :puts_v : :p_v, [v]) }; return const(0)
       elsif n.name == :p && n.receiver.nil? && args.size == 1 then p_one(args[0])
       elsif n.name == :inspect && args.empty? && n.receiver then inspect_str(n.receiver)
@@ -2237,7 +2265,7 @@ module Indus
         emit(:print_v, [expr(args[0])])   # no newline
       elsif n.name == :Integer && n.receiver.nil? && args.size == 1
         r = emit(:to_i, [expr(args[0])]); r.strict = true; r # Integer("junk") raises ArgumentError (Types: a String goes to __kernel_integer)
-      elsif n.name == :Integer && n.receiver.nil? && args.size == 2 then expr(n.copy(name: :to_i, receiver: args[0], arguments: n.arguments.copy(arguments: [args[1]]))) # Integer("1f", 16)
+      elsif n.name == :Integer && n.receiver.nil? && args.size == 2 then emit(:call, [demand(:__kernel_integer_base), expr(args[0]), expr(args[1])]) # strict parsing, unlike String#to_i
       elsif n.name == :Float && n.receiver.nil? && args.size == 1 then emit(:to_f, [expr(args[0])])
       elsif n.name == :String && n.receiver.nil? && args.size == 1 then to_s(expr(args[0]))
       elsif n.name == :Array && n.receiver.nil? && args.size == 1 # Array(x): nil -> [], an array itself, a range its elements, a scalar wrapped
@@ -2480,6 +2508,7 @@ module Indus
         else emit(:call, [demand(:__rand_int), expr(args[0])]) end
       elsif n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Array
         len = args[0] ? expr(args[0]) : const(0); fill = args[1] ? expr(args[1]) : (c = const(0); c.ty = :nil; c)
+        fill = emit(:box, [fill]) unless args[1] # real nil-filled storage, not an untyped empty-array seed
         emit(:anew, [len, fill])
       elsif n.name == :new && (n.receiver.is_a?(Prism::ConstantReadNode) || n.receiver.is_a?(Prism::ConstantPathNode)) && @classes[n.receiver.name]
         k = @classes[n.receiver.name]
@@ -2615,7 +2644,7 @@ module Indus
         emit(:libm, [n.name, expr(args[0])])
       elsif n.name == :** then emit(:pow, [expr(n.receiver), expr(args[0])]) # ipow or libm pow, by type
       elsif n.name == :pow && args.size == 1 && n.receiver && !const_recv?(n) then emit(:pow, [expr(n.receiver), expr(args[0])])
-      elsif n.name == :pow && args.size == 2 && n.receiver && !const_recv?(n) then emit(:call, [demand(:__num_pow_mod), expr(n.receiver), expr(args[0]), expr(args[1])])
+      elsif n.name == :pow && args.size == 2 && n.receiver && !const_recv?(n) then emit(:mcall, [:pow, expr(n.receiver), expr(args[0]), expr(args[1])])
       elsif %i[length size bytesize].include?(n.name) && args.empty? && n.receiver then emit(:alen, [expr(n.receiver)])
       elsif (n.name == :even? || n.name == :odd?) && args.empty? && n.receiver
         emit(:cmp, [emit(:and, [expr(n.receiver), const(1)]), const(0)], n.name == :even? ? :eq : :ne)
@@ -2678,7 +2707,8 @@ module Indus
       elsif n.name == :flatten! && args.empty? && n.receiver && !n.block then raise "flatten! as a value: its nil-or-self result needs in-place growth; use it as a statement or flatten" 
       elsif %i[sort! reverse! uniq! shuffle! compact!].include?(n.name) && args.empty? && n.receiver && !n.block # in place: compute, then write back into the same handle
         r = expr(n.receiver)
-        emit(:call, [demand(:__arr_replace), r, emit(:mcall, [n.name.to_s.chomp("!").to_sym, r])])
+        helper = %i[uniq! compact!].include?(n.name) ? :__arr_replace_if_shorter : :__arr_replace
+        emit(:call, [demand(helper), r, emit(:mcall, [n.name.to_s.chomp("!").to_sym, r])])
       elsif n.name == :each_with_index && args.empty? && n.receiver && !n.block # arr.each_with_index.map { |x, i| }; a hash: its pairs, indexed
         base = kind_of(n.receiver) == :hash ? hash_pairs(expr(n.receiver)) : expr(n.receiver)
         emit(:mcall, [:each_with_index_pairs, base])
@@ -2722,11 +2752,14 @@ module Indus
         if n.receiver.is_a?(Prism::LocalVariableReadNode) then shared?(n.receiver.name) ? write_shared(n.receiver.name, r) : @locals[lname(n.receiver.name)] = r
         elsif n.receiver.is_a?(Prism::InstanceVariableReadNode) then emit(:fld_set, [me_val, @klass.ivar(n.receiver.name), r]) end
         r
-      elsif n.name == :push && (n.receiver.is_a?(Prism::LocalVariableReadNode) || n.receiver.is_a?(Prism::InstanceVariableReadNode)) && !((k = kind_of(n.receiver)).is_a?(Symbol) && @classes[k])
-        a = expr(n.receiver); v = expr(args[0]); len = emit(:alen, [a])
-        r = emit(:aset, [a, len, v]) # may grow: rebind the home
-        if n.receiver.is_a?(Prism::LocalVariableReadNode) then shared?(n.receiver.name) ? write_shared(n.receiver.name, r) : @locals[lname(n.receiver.name)] = r
-        else emit(:fld_set, [me_val, @klass.ivar(n.receiver.name), r]) end
+      elsif n.name == :push && (n.receiver.is_a?(Prism::LocalVariableReadNode) || n.receiver.is_a?(Prism::InstanceVariableReadNode) || n.receiver.is_a?(Prism::ArrayNode)) && !((k = kind_of(n.receiver)).is_a?(Symbol) && @classes[k])
+        r = expr(n.receiver)
+        vals = args.map { expr(_1) } # evaluate every argument before the first append
+        vals.each { |v| r = emit(:aset, [r, emit(:alen, [r]), v]) }
+        unless vals.empty? # may grow: rebind the home once, including captured locals
+          if n.receiver.is_a?(Prism::LocalVariableReadNode) then shared?(n.receiver.name) ? write_shared(n.receiver.name, r) : @locals[lname(n.receiver.name)] = r
+          elsif n.receiver.is_a?(Prism::InstanceVariableReadNode) then emit(:fld_set, [me_val, @klass.ivar(n.receiver.name), r]) end
+        end
         r
       elsif n.name == :[] && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Array # Array[1, 2, 3]: the literal
         expr(Prism::ArrayNode.new(n.send(:source), 0, n.location, 0, args, nil, nil))
@@ -2988,8 +3021,9 @@ module Indus
         return n.name == :tap ? v : (r || v)
       end
       if %i[map! collect! select! reject! sort_by!].include?(n.name) && n.receiver && !@recv_value && kind_of(n.receiver) != :hash # in place: compute, then write back into the same handle
-        fresh = block_call(n.copy(name: n.name.to_s.chomp("!").to_sym), args)
-        return emit(:call, [demand(:__arr_replace), expr(n.receiver), fresh])
+        fresh = block_call(n.copy(name: n.name == :collect! ? :map : n.name.to_s.chomp("!").to_sym), args)
+        helper = %i[select! reject!].include?(n.name) ? :__arr_replace_if_shorter : :__arr_replace
+        return emit(:call, [demand(helper), expr(n.receiver), fresh])
       end
       # `(a..b).select { }`, `(a..b).reduce { }`, `n.times.map { }`: materialise the range, then iterate the array
       if n.receiver && !@recv_value && !%i[each map each_with_index times upto new open each_line sort_by min_by max_by sum count].include?(n.name)
@@ -3067,6 +3101,10 @@ module Indus
       if n.receiver && blk.is_a?(Prism::BlockNode) && !%i[each map].include?(n.name) && !(kind_of(n.receiver) == :hash && !@recv_value) # hashes: the pair-iteration block below
         mapped = ->(recv_node = n.receiver) { iterate_array_value(n.copy(name: :map), args, @recv_value || expr(recv_node)) }
         case n.name
+        when :fetch
+          params = blk.parameters&.parameters&.requireds&.map(&:name) || []
+          c = closure_value(params, free_locals(blk.body, params).select { |nm| @locals.key?(lname(nm)) }, blk.body&.body || [])
+          return emit(:call, [demand(:__arr_fetch_blk), @recv_value || expr(n.receiver), expr(args[0]), c])
         when :filter_map then return emit(:call, [demand(:__arr_compact), mapped.()])
         when :take_while, :drop_while, :index, :find_index, :one?
           arr = @recv_value || expr(n.receiver)
@@ -3113,12 +3151,18 @@ module Indus
       # pairs comes back as a hash, what yields a value stays a value
       if n.receiver && !@recv_value && (kind_of(n.receiver) == :hash || %i[each_key each_value each_pair transform_values transform_keys].include?(n.name)) && blk
         case n.name
+        when :sort
+          pairs = hash_pairs(expr(n.receiver))
+          params = blk.parameters&.parameters&.requireds&.map(&:name) || []
+          c = closure_value(params, free_locals(blk.body, params).select { |nm| @locals.key?(lname(nm)) }, blk.body&.body || [])
+          return emit(:call, [demand(:__arr_sort_cmp), pairs, c])
         when :find_all then return iterate_array_value(n.copy(name: :select), args, hash_pairs(expr(n.receiver))) # Enumerable#find_all on a Hash: an Array of pairs
         when :select, :filter, :reject, :filter!, :select!, :reject!, :keep_if, :delete_if
           r = n.copy(name: %i[reject reject! delete_if].include?(n.name) ? :reject : :select)
           res = emit(:call, [demand(:__pairs_to_hash), iterate_array_value(r, args, hash_pairs(expr(n.receiver)))])
           return res unless n.name.to_s.end_with?("!") || %i[keep_if delete_if].include?(n.name)
-          return emit(:call, [demand(:__hash_replace), expr(n.receiver), res]) # in place: rebuild the receiver's slots from the result
+          helper = %i[filter! select! reject!].include?(n.name) ? :__hash_replace_if_shorter : :__hash_replace
+          return emit(:call, [demand(helper), expr(n.receiver), res]) # in place: rebuild the receiver's slots from the result
         when :merge # h.merge(o) { |key, old, new| }: the block decides on a clash
           o = expr(args[0])
           params = blk.parameters&.parameters&.requireds&.map(&:name) || []
@@ -3157,6 +3201,12 @@ module Indus
         body = blk.body&.body || []
       end
       recv = n.receiver
+      if n.name == :map && recv.is_a?(Prism::CallNode) && recv.name == :each_with_index &&
+         recv.block.nil? && recv.arguments.nil? && kind_of(recv.receiver) == :array && params.size == 2
+        # Fuse the consumer: keep the original typed element, rather than boxing it
+        # into a heterogeneous pair and then destructuring it again.
+        return array_loop(expr(recv.receiver), :map_with_index, params, body)
+      end
       case n.name
       when :times then counted_loop(const(0), expr(recv), :lt, params, body)
       when :upto then counted_loop(expr(recv), expr(args[0]), :le, params, body)
@@ -3166,7 +3216,9 @@ module Indus
         if recv && n.block.is_a?(Prism::BlockNode) && !(n.name == :cycle && args.empty?)
           src = n.send(:source); loc = n.location
           produced = n.name == :cycle ? Prism::CallNode.new(src, 0, loc, 0, recv, nil, :*, loc, nil, Prism::ArgumentsNode.new(src, 0, loc, 0, args), nil, nil, nil) : n.copy(block: nil, name: { each_codepoint: :codepoints, each_grapheme_cluster: :grapheme_clusters, each_line: :lines, each_char: :chars, each_byte: :bytes }.fetch(n.name, n.name))
-          return block_call(Prism::CallNode.new(src, 0, loc, 0, produced, nil, :each, loc, nil, nil, nil, nil, n.block), [])
+          res = block_call(Prism::CallNode.new(src, 0, loc, 0, produced, nil, :each, loc, nil, nil, nil, nil, n.block), [])
+          return expr(recv) if %i[scan each_char each_byte each_line each_codepoint each_grapheme_cluster].include?(n.name) # these return the receiver
+          return res
         end
       when :fill # xs.fill { |i| v }: xs.replace(Array.new(xs.size) { |i| v })
         if recv && n.block.is_a?(Prism::BlockNode) && args.empty?
@@ -3234,7 +3286,9 @@ module Indus
           return emit(:call, [demand(:__arr_take), sorted, expr(args[0])])
         end
         return emit(:call, [demand(n.name == :uniq ? :__arr_uniq_by : :"__arr_#{n.name}"), arr, keys])
-      when :keep_if then return block_call(n.copy(name: :select!), args) # keep_if is select!
+      when :keep_if # keep_if always returns self, unlike select!
+        fresh = block_call(n.copy(name: :select), args)
+        return emit(:call, [demand(:__arr_replace), expr(n.receiver), fresh])
       when :reduce, :inject # a fold: acc = body(acc, elem)
         arr = recv_val(recv)
         accv = :"fold#{@f.blocks.size}:v"
@@ -3318,7 +3372,7 @@ module Indus
         return @locals.delete(outv)
       when :sum, :count # accumulate the block's value / truthiness
         accv = :"acc#{@f.blocks.size}:v"
-        @locals[accv] = const(0)
+        @locals[accv] = n.name == :sum && args[0] ? expr(args[0]) : const(0)
         r = recv.is_a?(Prism::ParenthesesNode) ? recv.body.body.last : recv
         iter = ->(i, ps, pfx) { @locals[:"#{pfx}#{ps[0]}"] = i if ps[0]; @sum_target = [accv, n.name] }
         if r.is_a?(Prism::RangeNode) && !str_range?(r)
@@ -3340,11 +3394,16 @@ module Indus
             arr = emit(:anew, [len, fill])
             outv = :"rmap#{@f.blocks.size}:out"
             @locals[outv] = arr
-            counted_loop(lo, hi, r.exclude_end? ? :lt : :le, params, body) do |i, ps, pfx|
+            br = counted_loop(lo, hi, r.exclude_end? ? :lt : :le, params, body) do |i, ps, pfx|
               @locals[:"#{pfx}#{ps[0]}"] = i if ps[0]
               @map_target = [outv, emit(:sub, [i, lo])]
             end
-            return @locals.delete(outv)
+            res = @locals.delete(outv)
+            if br.op == :phi # a `break v` left the loop: v then, the array on the normal exit
+              br.args = br.args.map { |(b, v)| v.op == :const && v.ty == :nil && b.name.to_s.start_with?("head") ? [b, res] : [b, v] }
+              return br
+            end
+            return res
           end
           return counted_loop(lo, hi, r.exclude_end? ? :lt : :le, params, body)
         end
@@ -3395,6 +3454,7 @@ module Indus
       map_target, sum_target, fold_target, select_target = @map_target, @sum_target, @fold_target, @select_target
       pred_target, group_target, partition_target, flat_target, memo_target = @pred_target, @group_target, @partition_target, @flat_target, @memo_target
       @map_target = @sum_target = @fold_target = @select_target = @pred_target = @group_target = @partition_target = @flat_target = @memo_target = nil
+      @loop[:map_target] = map_target; @loop[:fold_target] = fold_target # `next v` inside the body stores v as this iteration's value
       if (guard = @body_guard) # hash iteration: run the body only for used slots
         @body_guard = nil
         tb, eb, mb = @f.new_block(:gthen), @f.new_block(:gelse), @f.new_block(:gmerge)
@@ -3580,24 +3640,29 @@ module Indus
 
     def array_loop(arr, kind, params, body)
       len = emit(:alen, [arr])
-      out = (emit(:anew, [len, (c = const(0); c.ty = :nil; c)])) if kind == :map
+      out = (emit(:anew, [len, (c = const(0); c.ty = :nil; c)])) if %i[map map_with_index].include?(kind)
       outv = :"map#{@f.blocks.size}:out"
       @locals[outv] = out if out
       counted_loop(const(0), len, :lt, params, body) do |i, ps, pfx|
         el = emit(:aget, [arr, i])
-        if kind == :each_with_index
+        if %i[each_with_index map_with_index].include?(kind)
           bind_elem([ps[0]], pfx, el)
           @locals[:"#{pfx}#{ps[1]}"] = i if ps[1]
         else
           bind_elem(ps, pfx, el)
         end
-        if kind == :map
+        if %i[map map_with_index].include?(kind)
           # the body's value is stored at the latch: wrap body so its last value is captured
           @map_target = [outv, i]
         end
       end.then do |r|
         if out
-          res = @locals.delete(outv); res
+          res = @locals.delete(outv)
+          if r.op == :phi # a `break v` left the loop with v: v then, the built array on the normal exit
+            r.args = r.args.map { |(b, v)| v.op == :const && v.ty == :nil && v.args[0] == 0 && b.name.to_s.start_with?("head") ? [b, res] : [b, v] }
+            next r
+          end
+          res
         elsif r.op == :phi then r # a `break v` left the loop with v
         else kind == :each ? arr : r end
       end
@@ -3970,7 +4035,7 @@ module Indus
     end
 
     def lower_chain(tests, else_body)
-      return (else_body.map { expr(_1) }.last || const(0)) if tests.empty?
+      return (else_body.map { expr(_1) }.last || nil_const) if tests.empty? # no arm taken and no else: nil
       (conds, body, arm_facts), *rest = tests
       arm_facts ||= []
       tb, eb, mb = @f.new_block(:then), @f.new_block(:else), @f.new_block(:merge)
@@ -3981,7 +4046,7 @@ module Indus
         emit(:condbr, [v, tb, nxt]); @cur = nxt
       end
       before = @locals.dup
-      @cur = tb; narrow(arm_facts); tv = body.map { expr(_1) }.last || const(0); unnarrow(arm_facts, before)
+      @cur = tb; narrow(arm_facts); tv = body.map { expr(_1) }.last || nil_const; unnarrow(arm_facts, before)
       tend, tl = @cur, @locals; emit(:br, [mb]) unless @cur.term
       @cur = eb; @locals = before.dup; ev = lower_chain(rest, else_body); eend, el = @cur, @locals; emit(:br, [mb]) unless @cur.term
       @cur = mb; @locals = merge_locals(mb, [[tend, tl], [eend, el]])

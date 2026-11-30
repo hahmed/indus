@@ -324,6 +324,9 @@ module Indus
             callee, *args = i.args
             return nil if callee.stores_other
             args.each_with_index { |a, k| return nil if callee.stores_param[k] && !own[a] } # the callee stores into it: it must be ours this iteration (a load is not)
+            # the callee allocates and stores into one of ours (Cell#initialize: @links = []): what it stored lives in this region too, and
+            # a survivor copy of ours would not carry it out -- no region
+            return nil if callee.allocates && callee.stores_param.any? && args.any? { |a| own[a] }
           when :pcall, :sendsw then return nil
           when :hsave, :hrestore then return nil # already a region at this level
           end

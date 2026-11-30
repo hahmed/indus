@@ -22,6 +22,16 @@ def __arr_each_cons1(a, n)
   out
 end
 
+def __arr_zip0(a)
+  out = []
+  i = 0
+  while i < a.length
+    out.push([a[i]])
+    i = i + 1
+  end
+  out
+end
+
 def __arr_zip(a, b)
   out = []
   i = 0
@@ -133,16 +143,6 @@ end
 def __str_slice1(s, i) = s[i]
 
 def __arr_minmax(a) = [__arr_min(a), __arr_max(a)]
-
-def __arr_sum_f(a)
-  t = 0.0
-  i = 0
-  while i < a.length
-    t = t + a[i]
-    i = i + 1
-  end
-  t
-end
 
 def __arr_product(a, b)
   out = []
@@ -691,6 +691,7 @@ end
 
 def __arr_slice(a, start, len)
   start = a.length + start if start < 0
+  return nil if start < 0 || start > a.length || len < 0
   out = []
   i = start
   while i < start + len && i < a.length
@@ -729,7 +730,7 @@ def __arr_slice_range(a, lo, hi, excl)
   lo = lo + n if lo < 0
   hi = hi + n if hi < 0
   hi = hi - 1 if excl == 1
-  return [] if lo > n || lo < 0
+  return nil if lo > n || lo < 0
   hi = n - 1 if hi >= n
   len = hi - lo + 1
   len = 0 if len < 0
@@ -760,6 +761,12 @@ def __arr_each_with_index_pairs(a)
 end
 
 def __arr_join0(a) = __arr_join(a, "")
+
+# uniq!/compact! only remove elements: unchanged means nil, changed keeps a's handle.
+def __arr_replace_if_shorter(a, b)
+  return nil if a.length == b.length
+  __arr_replace(a, b)
+end
 
 # a's contents become b's; a keeps its identity (the bang methods)
 def __arr_replace(a, b)
@@ -1433,6 +1440,21 @@ def __arr_flatten(a) # tagged elements: an element that is an array is spliced i
   out
 end
 
+def __arr_flatten_nested_all(a)
+  out = []
+  i = 0
+  while i < a.length
+    e = a[i].flatten
+    j = 0
+    while j < e.length
+      out.push(e[j])
+      j = j + 1
+    end
+    i = i + 1
+  end
+  out
+end
+
 def __arr_flatten_nested(a) # array elements: splice each one in
   out = []
   i = 0
@@ -1661,6 +1683,11 @@ def __hash_merge_blk(a, b, blk)
 end
 def __hash_fetch_blk(h, k, blk) = __hkey_p(h, k) ? h[k] : blk.call(k)
 # rebuild h's slots from `from` (same key/value types): the in-place variants
+def __hash_replace_if_shorter(h, from)
+  return nil if __hcount(h) == __hcount(from)
+  __hash_replace(h, from)
+end
+
 def __hash_replace(h, from)
   pairs = __hash_to_a(from)
   base = __handle(h)
@@ -2031,6 +2058,12 @@ def __arr_product0(a)
   out
 end
 def __arr_find_index(a, x) = __arr_index(a, x)
+def __arr_fetch_blk(a, i, blk)
+  at = i < 0 ? a.length + i : i
+  return blk.call(i) if at < 0 || at >= a.length
+  a[at]
+end
+
 def __arr_fetch(a, i)
   j = i < 0 ? a.length + i : i
   raise(IndexError, "index " + i.to_s + " outside of array bounds: " + (0 - a.length).to_s + "..." + a.length.to_s) if j < 0 || j >= a.length
@@ -2166,7 +2199,22 @@ def __arr_each_index(a)
 end
 def __arr_cycle1(a, n) = __arr_times(a, n)
 def __arr_dig1(a, i) = a[i]
-def __arr_eql_p(a, b) = __arr_eq(a, b)
+def __arr_eql_p(a, b)
+  return false if a.length != b.length
+  i = 0
+  while i < a.length
+    x = __to_dyn(a[i])
+    y = __to_dyn(b[i])
+    xf = __tag(x) == 14 && !__big_p(x)
+    yf = __tag(y) == 14 && !__big_p(y)
+    return false if xf != yf
+    return false unless __dyn_eq(x, y)
+    i = i + 1
+  end
+  true
+end
+# Unlike numeric element types cannot be eql?, except when neither array has elements.
+def __arr_eql_unlike_numeric(a, b) = a.length == 0 && b.length == 0
 def __arr_sample0(a) = a[__rand_int(a.length)]
 def __arr_minmax_by(a, keys) = a.length == 0 ? [nil, nil] : [__arr_min_by(a, keys), __arr_max_by(a, keys)]
 # uniq { |x| key }: the first element for each distinct key

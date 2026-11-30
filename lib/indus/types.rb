@@ -153,7 +153,8 @@ module Indus
               # a typed container entering a tagged slot it does not own (an element read out of
               # another container): the tag promises tagged elements, so a copy that has them goes
               # instead. Inserted here, during typing, so the copier is typed like any other call.
-              if dest == :dyn && (vt = of(f, v)).is_a?(Array) && %i[hval_at hkey_at aget hget apop].include?(v.op) &&
+              dyn_shaped = dest == :dyn || (arr(dest) && dest[1] == :dyn) || (hsh(dest) && dest[1] == :dyn && dest[2] == :dyn)
+              if dyn_shaped && (vt = of(f, v)).is_a?(Array) && %i[hval_at hkey_at aget hget apop fld_get gget].include?(v.op) &&
                  (arr(vt) && vt[1] && vt[1] != :dyn || hsh(vt) && vt[1] && (vt[1] != :dyn || vt[2] != :dyn))
                 cp = Inst.new(:call, [fn(arr(vt) ? :__box_elems_arr : :__box_elems_hash), v])
                 cp.ty = arr(vt) ? [:arr, :dyn] : [:hash, :dyn, :dyn]
@@ -170,6 +171,14 @@ module Indus
               mn = c.name.to_s.split("#").last.sub(/'+\z/, "").to_sym
               same = pt[1].all? { |cn| @classes[cn] && (kind, payload = resolve(@classes[cn], mn, i.args.size - 2, allow_missing: true); kind == :call && payload.equal?(c)) }
               unless same then i.op = :mcall; i.args = [mn, *i.args[1..]]; bind(f, i); changed = true end
+            end
+            if @settled && i.op == :call && i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_eql_p" &&
+               arr(lt = of(f, i.args[1])) && arr(rt = of(f, i.args[2])) &&
+               ([lt[1], rt[1]] == [:int, :float] || [lt[1], rt[1]] == [:float, :int])
+              i.args[0] = fn(:__arr_eql_unlike_numeric); i.ty = nil; i.bound_to = nil; changed = true
+            end
+            if @settled && i.op == :call && i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_sum" && of(f, i.args[1]) == [:arr, :float]
+              i.args[0] = fn(:__arr_sum_f); i.ty = nil; i.bound_to = nil; changed = true
             end
             if i.op == :call && i.args[0].name == :__arr_inspect && of(f, i.args[1]) == :dyn # the array became a tagged value: inspect by tag
               i.args[0] = fn(:__dyn_inspect); changed = true
@@ -278,6 +287,9 @@ module Indus
               # keys that are Symbols order by name
               c = Inst.new(:call, [fn(:__arr_sym_names), i.args[2]]); c.ty = [:arr, :str]; c.keyed_by_name = true; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               i.args[2] = c; changed = true
+            end
+            if i.op == :pcall && (jt = of(f, i)) && (jt == :int? || jt == :dyn || jt == :float || jt == :str) # the arms agree on one result representation: an arm returning nil / an int takes the join's (the sentinel, a box)
+              i.args[0].each { |(_, kd, pl)| next unless kd == :call && pl.rtype && pl.rtype != jt && (%i[nil int].include?(pl.rtype) || jt == :dyn); pl.rtype = jt; changed = true }
             end
             if i.op == :call && i.splice_vals && (vt = of(f, i.args[4])) && !arr(vt) && vt != :dyn # a[i, n] = scalar: the one value as the replacement list
               one = Inst.new(:const, [1]); one.ty = :int; one.block = i.block; i.block.insts.insert(i.block.insts.index(i), one)
@@ -542,7 +554,8 @@ module Indus
               # the settled round; containers and objects go as soon as their type is known
               if @settled && i.op == :call && i.args[0].name.to_s.start_with?("__arr_flatten") && !i.args[0].name.to_s.include?("nested") &&
                  (at = of(f, i.args[1])) && arr(at) && at[1] && at[1] != :dyn # the elements are known: no tag test, no recursion
-                i.args[0] = fn(arr(at[1]) ? :__arr_flatten_nested : :__arr_dup); i.ty = nil; i.bound_to = nil
+                nested = i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_flatten" ? :__arr_flatten_nested_all : :__arr_flatten_nested
+                i.args[0] = fn(arr(at[1]) ? nested : :__arr_dup); i.ty = nil; i.bound_to = nil
                 f.all.each { |u| u.ty = nil if (u.op == :phi ? u.args.map(&:last) : u.args).include?(i) } # what the old result shaped re-derives
                 changed = true
               end
@@ -674,6 +687,14 @@ module Indus
                   f.all.each { |u| swap_operand(u, a, cp) unless u.equal?(cp) }
                 else
                   a.op == :param ? f.ptypes[f.params.index(a)] = join(cur, nt) : a.ty = join(cur, nt)
+                  if %i[aget hget hval_at].include?(a.op) && (pt = of(f, a.args[0])) # an array read out of a container (rows[i] << x): the parent's element type widens with it
+                    jt = join(cur, nt)
+                    npt = arr(pt) ? [:arr, join(pt[1], jt)] : hsh(pt) ? [:hash, pt[1], join(pt[2], jt)] : nil
+                    if npt && npt != pt
+                      pr = a.args[0]; pr = pr.args[0] while %i[aset hset].include?(pr.op)
+                      pr.op == :param ? f.ptypes[f.params.index(pr)] = npt : pr.ty = npt
+                    end
+                  end
                 end
                 changed = true
               end
@@ -684,9 +705,21 @@ module Indus
                 nt = [:hash, kt, vt]; cur = of(f, h)
                 if cur.nil? || join(cur, nt) != cur
                   h = h.args[0] while h.op == :hset
+                  if h.op == :call && h.args[0].is_a?(Func) && !prelude?(h.args[0]) && hsh(cur) && cur[1] && join(cur, nt)[1] != cur[1] && !h.args[0].returns_fresh
+                    raise "#{f.name}: a key of another kind stored into a Hash returned by #{h.args[0].name} (an element of its argument): the source would have to change representation; not supported"
+                  end
                   h.op == :param ? f.ptypes[f.params.index(h)] = join(cur, nt) : h.ty = join(cur, nt); changed = true
                 end
                 h = h.args[0] while h.op == :hset
+                if %i[hget hval_at aget].include?(h.op) && (pt = of(f, h.args[0])) # a hash read out of a container (root["a"]["b"] = v): the parent's element type widens with it
+                  jt = join(cur, nt)
+                  npt = arr(pt) ? [:arr, join(pt[1], jt)] : hsh(pt) ? [:hash, pt[1], join(pt[2], jt)] : nil
+                  if npt && npt != pt
+                    pr = h.args[0]; pr = pr.args[0] while %i[aset hset].include?(pr.op)
+                    pr.op == :param ? f.ptypes[f.params.index(pr)] = npt : pr.ty = npt
+                    changed = true
+                  end
+                end
                 if h.op == :fld_get && (k = of(f, h.args[0])) && !poly?(k) && @classes[k] && (it = @ivars[k][h.args[1]]) != (jt = join(it, join(cur, nt))) # the field's hash widens too: the read is recomputed from the table each round
                   @ivars[k][h.args[1]] = jt; changed = true
                 end
@@ -1134,9 +1167,9 @@ module Indus
           return widen_elements_to_dyn(f, v.args[rp + 1], dest)
         end
         callee.rtype = nt # the callee's returned container: its stores box, through its own ret flow
-      when :hval_at, :hkey_at
-        return false # a value read out of a hash's own storage: relabelling it would promise tagged
-                     # elements the hash does not hold. The flow inserts a converting copy instead.
+      when :hval_at, :hkey_at, :fld_get, :gget
+        return false # a value read out of a hash's own storage / a field / a global: relabelling it would promise tagged
+                     # elements the container does not hold. The flow inserts a converting copy instead.
       else v.ty = nt
       end
       true
@@ -1515,7 +1548,8 @@ module Indus
         # :nil as a joined type can still widen (an arm whose type has not arrived yet joins as
         # nil); only a literal nil is certainly nil
         all_nil_elem = i.args[0].op == :aget && @settled && (ct = of(f, i.args[0].args[0])) && arr(ct) && ct[1] == :nil && i.args[0].args[0].is_a?(Inst) && literal_origin?(i.args[0].args[0]) && !mixed_literal?(i.args[0].args[0]) && all_nil_literal?(i.args[0].args[0]) # an element of an all-nil literal ([nil, nil])
-        return unless all_nil_elem || i.args[0].op == :const || i.args[0].op == :phi && i.args[0].args.all? { |(_, v)| v.op == :const && v.ty == :nil }
+        nil_field = @settled && %i[fld_get gget].include?(i.args[0].op) # a field / global that is nil wherever it is written, after the fixpoint
+        return unless all_nil_elem || nil_field || i.args[0].op == :const || i.args[0].op == :phi && i.args[0].args.all? { |(_, v)| v.op == :const && v.ty == :nil }
         i.op = :sconst; i.args = ["nil"]
       when :sym then i.op = :call; i.args = [fn(:__sym_inspect), i.args[0]]
       else
@@ -1547,6 +1581,18 @@ module Indus
         recv = coerce(f, i.block, i, recv, BIG); i.args[1] = recv; t = BIG
       end
       if name == :__isqrt_of && t then i.op = :call; i.args = [fn(big?(t) ? :__big_isqrt : :__num_isqrt), recv]; i.ty = big?(t) ? BIG : :int; return end
+      # Modular products may overflow even when every operand fits in an Integer register.
+      # Choose the representation only after receiver and argument types settle.
+      if (t == :int || big?(t)) && name == :pow && args.size == 2 && @settled
+        et = of(f, args[0]); mt = of(f, args[1])
+        return unless et && mt
+        if et == :int && (mt == :int || big?(mt))
+          base = big?(t) ? recv : coerce(f, i.block, i, recv, BIG)
+          modulus = big?(mt) ? args[1] : coerce(f, i.block, i, args[1], BIG)
+          i.op = :call; i.args = [fn(:__big_pow_mod), base, args[0], modulus]; i.ty = BIG
+          return
+        end
+      end
       if big?(t) && name == :to_s && args.size == 1 then i.op = :call; i.args = [fn(:__big_to_s1), recv, args[0]]; i.ty = :str; return end # a Bignum in a base
       if big?(t) && (bm = BIG_METHODS[name]) && (bm[0].nil? || args.size <= 1) # a method on a Bignum: the prelude's
         callee, rt = bm
@@ -1563,6 +1609,7 @@ module Indus
         if %i[gcd lcm divmod remainder div modulo <=> eql? coerce fdiv].include?(name) # a binary op: the argument lifted to BIG; <=> with a non-integer is nil
           at = of(f, args[0]); return unless at
           if name == :<=> && !(%i[int int? float].include?(at) || big?(at)) then i.op = :const; i.args = [0]; i.ty = :nil; return end
+          if name == :eql? && !big?(at) && !%i[int int?].include?(at) then i.op = :const; i.args = [0]; i.ty = :bool; return end
           if at == :float # bignum <=> float / bignum.fdiv(float): through the float value
             bf = Inst.new(:call, [fn(:__big_to_f), recv]); bf.ty = :float; bf.block = i.block; i.block.insts.insert(i.block.insts.index(i), bf)
             if name == :<=> then i.op = :call; i.args = [fn(:__num_spaceship), bf, args[0]]; i.ty = :int
@@ -1570,7 +1617,6 @@ module Indus
             else i.op = :call; i.args = [fn(:__raise_type_error), Inst.new(:sconst, ["Float can't be coerced into Integer"]).tap { _1.ty = :str; _1.block = i.block; i.block.insts.insert(i.block.insts.index(i), _1) }]; i.ty = :nil end
             return
           end
-          if name == :eql? && !big?(at) then i.op = :const; i.args = [0]; i.ty = :bool; return end
           args[0] = coerce(f, i.block, i, args[0], BIG) unless big?(at)
         end
         i.op = :call; i.args = [fn(callee), recv, *args]
@@ -1737,6 +1783,26 @@ module Indus
           i.op = :const; i.args = [0]; i.ty = :nil; return
         end
         i.op = :call; i.args = [fn(t == :str ? :__str_spaceship : :__num_spaceship), recv, *args]; return
+      end
+      return if %i[int float str bool sym].include?(t) && !@settled && @lower.user_family_defs&.include?(:"__nil_#{name}") && %i[phi param aget hget call].include?(recv.op) # a `class NilClass` def of this name exists: the receiver may still turn nullable -- wait
+      if t == :int? && !i.dyn_split && @lower.user_family_defs&.include?(:"__nil_#{name}") && (nf = prelude_method("nil", name, args.size)) # a nullable int calling a user `class NilClass` def: the sentinel decides
+        return unless @settled # (wait: the receiver may still narrow)
+        i.dyn_split = true
+        b = i.block; at = b.insts.index(i)
+        rest = b.insts[at..]; b.insts = b.insts[0...at]
+        nb = f.new_block(:isnil); ob = f.new_block(:notnil); jb = f.new_block(:niljoin)
+        jb.insts = rest; rest.each { _1.block = jb }
+        f.blocks.each { |bb| bb.phis.each { |p| p.args.map! { |(pred, x)| [pred.equal?(b) ? jb : pred, x] } } }
+        sentinel = Inst.new(:const, [INT_NIL]); sentinel.ty = :int; sentinel.block = b; b << sentinel
+        c = Inst.new(:cmp, [recv, sentinel], :eq); c.ty = :bool; c.block = b; b << c
+        b << Inst.new(:condbr, [c, nb, ob]).tap { _1.block = b }
+        z = Inst.new(:const, [0]); z.ty = :nil; z.block = nb; nb << z
+        nc = Inst.new(:call, [nf, z, *args]); nc.block = nb; nb << nc; nb << Inst.new(:br, [jb]).tap { _1.block = nb }
+        jb.insts.delete(i); i.block = ob; ob.insts << i; ob << Inst.new(:br, [jb]).tap { _1.block = ob }
+        i.args[1] = Inst.new(:nop, [recv]).tap { _1.ty = :int; _1.block = ob; ob.insts.insert(0, _1) } # the integer arm: a plain int
+        ph = jb.phi; ph.args = [[nb, nc], [ob, i]]
+        f.replace_uses(i, ph); ph.args = [[nb, nc], [ob, i]]
+        return
       end
       t = :int if t == :int? # a nullable int used as a receiver: nil would have raised
       if name == :frozen? && args.empty? && t # no frozen bit: scalars are frozen, everything else reports false (freeze is accepted and does nothing)

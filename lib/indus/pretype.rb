@@ -77,6 +77,13 @@ module Indus
       end
     end
 
+    public def breaks_with_value?(node)
+      return false unless node.is_a?(Prism::Node)
+      return true if node.is_a?(Prism::BreakNode) && node.arguments
+      return false if node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode) || node.is_a?(Prism::DefNode)
+      node.compact_child_nodes.any? { breaks_with_value?(_1) }
+    end
+
     def set_ret(k, kind) = (nk = join(@ret[k], kind); (@ret[k] = nk; @changed = true) if nk != @ret[k])
     def set_param(k, i, kind) = (cur = @params[k][i]; nk = join(cur, kind); (@params[k][i] = nk; @changed = true) if nk != cur)
     def set_ivar(klass, iv, kind) = (cur = @ivars[klass][iv]; nk = join(cur, kind); (@ivars[klass][iv] = nk; @changed = true) if nk != cur)
@@ -170,6 +177,10 @@ module Indus
       blk = n.block.is_a?(Prism::BlockNode) ? n.block : nil
 
       # block parameters get the element kind of what is iterated, then the body is walked
+      if blk && breaks_with_value?(blk.body) # `break v` inside: the call's value is v or the construct's own -- not one kind
+        (blk.body&.body || []).each { expr(_1, env, klass, fkey) }
+        return nil
+      end
       if blk
         params = blk.parameters.is_a?(Prism::BlockParametersNode) && blk.parameters.parameters ? blk.parameters.parameters.requireds.map { _1.respond_to?(:name) ? _1.name : nil } : [] # |(a, b)| destructures: no name for that slot
         benv = env # blocks share the enclosing locals
@@ -202,6 +213,8 @@ module Indus
            :delete, :squeeze, :center, :ljust, :rjust, :inspect, :join, :chr, :sub, :gsub, :slice, :insert, :prepend then :str
       when :to_f then :float
       when :+@, :-@, :dup, :clone, :freeze, :itself then recv # unary plus/minus and copies keep the kind
+      when :pack then :str
+      when :unpack, :bytes, :chars, :lines, :codepoints then [:array, nil]
       when :match then (recv == :str || n.receiver.is_a?(Prism::RegularExpressionNode) || recv == :Regexp) && !n.block ? :MatchData : nil
       when :new
         cname = n.receiver.is_a?(Prism::ConstantReadNode) || n.receiver.is_a?(Prism::ConstantPathNode) ? n.receiver.name : nil
