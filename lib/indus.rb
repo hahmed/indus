@@ -54,27 +54,73 @@ module Indus
       (ENV["INDUS_LOAD_PATH"].to_s.split(":") + [File.join(__dir__, "indus", "stdlib"), RbConfig::CONFIG["rubylibdir"], *gems]).reject(&:empty?)
     end
   end
-  def self.expand_requires(src, dir, seen = {})
-    src.gsub(/^[ \t]*require(_relative)?[ (]\s*["']([^"']+)["']\)?[ \t]*(?:#.*)?$/) do
-      rel, name = $1, $2
-      if !rel && !name.start_with?(".", "/")
-        next "" if BUILTIN_LIBS.include?(name)
-        found = load_path.map { |d| File.join(d, name.end_with?(".rb") ? name : "#{name}.rb") }.find { File.exist?(_1) }
-        raise "require '#{name}': not found in the prelude or on the load path (#{load_path.join(':')}); C extensions are not available" unless found
-        next "" if seen[found]
-        seen[found] = true
-        next "# -- #{found}\n" + expand_requires(File.read(found), File.dirname(found), seen) + "\n"
+  class RequireError < StandardError; end
+
+  def self.expand_required_file(path, seen)
+    expand_requires(File.read(path), File.dirname(path), seen, file: path)
+  rescue RequireError => error
+    raise RequireError, "#{File.basename(path)} -> #{error.message}"
+  end
+
+  def self.expand_requires(src, dir, seen = {}, file: nil)
+    parsed = Prism.parse(src)
+    raise RequireError, "syntax error: #{parsed.errors.first.message}" unless parsed.success?
+    statements = parsed.value.statements.body
+    calls = []
+    locations = []
+    visit = ->(node) do
+      if file
+        case node
+        when Prism::SourceFileNode then locations << [node.location, file.dump]
+        when Prism::SourceLineNode then locations << [node.location, node.location.start_line.to_s]
+        when Prism::CallNode
+          if node.name == :__dir__ && node.receiver.nil? && node.arguments.nil? && !node.block
+            locations << [node.location, File.expand_path(dir).dump]
+          end
+        end
       end
-      path = File.expand_path(name.end_with?(".rb") ? name : "#{name}.rb", dir)
-      raise "#{rel ? 'require_relative' : 'require'} '#{name}': no such file #{path}" unless File.exist?(path)
-      next "" if seen[path]
-      seen[path] = true
-      "# -- #{path}\n" + expand_requires(File.read(path), File.dirname(path), seen) + "\n"
+      if node.is_a?(Prism::CallNode) && node.receiver.nil? && %i[require require_relative].include?(node.name)
+        # Leave non-top-level loads in the AST. Lowering records a refusal
+        # on their instruction, checked only after reachability is settled.
+        return if !statements.include?(node)
+        args = node.arguments&.arguments
+        unless args&.size == 1 && args.first.is_a?(Prism::StringNode) && !node.block
+          raise RequireError, "line #{node.location.start_line}: #{node.name} needs one literal path"
+        end
+        calls << node
+      end
+      node.compact_child_nodes.each { visit.call(_1) }
     end
+    visit.call(parsed.value)
+    replacements = calls.map do |node|
+      replacement = expand_require(node.name == :require_relative, node.arguments.arguments.first.unescaped, dir, seen)
+      [node.location, replacement]
+    end
+    result = src.b
+    (replacements + locations).sort_by { |location, _| location.start_offset }.reverse_each do |location, replacement|
+      result = result.byteslice(0, location.start_offset) + replacement.b + result.byteslice(location.end_offset..)
+    end
+    result.force_encoding(src.encoding)
+  end
+
+  def self.expand_require(rel, name, dir, seen)
+    if !rel && !name.start_with?(".", "/")
+      return "true" if BUILTIN_LIBS.include?(name)
+      path = load_path.map { |d| File.join(d, name.end_with?(".rb") ? name : "#{name}.rb") }.find { File.file?(_1) }
+      raise RequireError, "require '#{name}': no Ruby source found; native extensions are not supported (searched #{load_path.size} load-path entries)" unless path
+    else
+      path = File.expand_path(name.end_with?(".rb") ? name : "#{name}.rb", dir)
+      raise RequireError, "#{rel ? 'require_relative' : 'require'} '#{name}': no such file #{path}" unless File.file?(path)
+    end
+    path = File.expand_path(path)
+    identity = File.realpath(path)
+    return "false" if seen[identity]
+    seen[identity] = true
+    "\n" + expand_required_file(path, seen) + "\ntrue\n"
   end
 
   def self.compile(src, standalone: nil, file: nil)
-    src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd)
+    src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd, {}, file: file || "main.rb")
     user_src = src
     src = PRELUDE_CORE + "\n" + src          # Float#to_s and friends, in Ruby
     src = PRELUDE_GC + "\n" + src if GC.enabled? # the collector rides along as Ruby
@@ -86,6 +132,9 @@ module Indus
     Types.standalone = standalone
     Types.run(funcs, lower.classes, lower)
     funcs = Passes.prune(funcs)
+    funcs.each do |f|
+      f.all.each { |i| raise RequireError, i.load_refusal if i.load_refusal }
+    end
     funcs.each { |f| raise f.unbound_yield if f.unbound_yield && f.name != :main }
     funcs.each { Passes.run(_1) unless ENV["NOPASS"] }
     funcs.each { Peephole.run(_1) unless ENV["NOPEEP"] }
@@ -170,7 +219,10 @@ module Indus
     # raises into it) cannot be compiled and cannot be called: it goes with the ones the main unit has
     extra.reject! { |g| g.params.each_index.any? { |k| g.ptypes[k].nil? } && g.all.any? { |i| %i[eputs_v puts_v p_v].include?(i.op) } }
     $stderr.puts "seam extras: #{extra.map(&:name).inspect}" if ENV["SEAM_LOG"]
-    [f, *extra].each { Passes.run(_1) }
+    [f, *extra].each do |g|
+      g.all.each { |i| raise RequireError, i.load_refusal if i.load_refusal }
+      Passes.run(g)
+    end
     [f, *extra].each { Peephole.run(_1) unless ENV["NOPEEP"] }
     extra.each { Ranges.run(_1) unless ENV["NORANGES"] }
     GC.mark_allocators(unit.funcs + [f, *extra])

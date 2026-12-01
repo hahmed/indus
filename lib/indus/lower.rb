@@ -1927,6 +1927,16 @@ module Indus
     end
 
     def call(n)
+      if n.receiver.nil? && %i[require require_relative].include?(n.name)
+        path = n.arguments&.arguments&.first
+        name = path.is_a?(Prism::StringNode) ? path.unescaped.inspect : "(computed path)"
+        message = "#{n.name} #{name} in #{@f.name}: runtime loading is not supported yet"
+        # Give typing a bottom-producing instruction. A surviving marker is
+        # refused before codegen, so this placeholder exception never executes.
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+        refusal.load_refusal = message
+        return refusal
+      end
       if n.receiver.is_a?(Prism::LocalVariableReadNode) && (value = @locals[lname(n.receiver.name)]) && value.class_origin
         return call(n.copy(receiver: value.class_origin))
       end

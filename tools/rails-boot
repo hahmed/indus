@@ -1,0 +1,48 @@
+#!/usr/bin/env ruby
+# Probe an external Rails checkout without modifying it or invoking database tasks.
+# Usage: tools/rails-boot APP [rails|application|environment] [cruby|indus]
+require "rbconfig"
+require "tmpdir"
+require "open3"
+
+app, stage, engine = ARGV
+abort "usage: tools/rails-boot APP [rails|application|environment] [cruby|indus]" unless app
+app = File.realpath(app)
+stage ||= "rails"
+engine ||= "indus"
+abort "unknown stage: #{stage}" unless %w[rails application environment].include?(stage)
+abort "unknown engine: #{engine}" unless %w[cruby indus].include?(engine)
+abort "not a Rails checkout: #{app}" unless File.file?(File.join(app, "config/application.rb"))
+
+# Environment initialization can contact configured services. It is opt-in;
+# the default only loads Rails itself through the application's bundle.
+source = case stage
+when "rails"
+  "require 'rails'\nputs Rails.version\n"
+when "application"
+  "require #{File.join(app, 'config/application').dump}\nputs Rails.application.class.name\n"
+when "environment"
+  "require #{File.join(app, 'config/environment').dump}\nputs Rails.application.initialized?\n"
+end
+compiler = File.expand_path("../bin/indus", __dir__)
+Dir.mktmpdir("indus-rails-boot-") do |dir|
+  driver = File.join(dir, "boot.rb")
+  File.write(driver, source)
+  env = { "RAILS_ENV" => "test", "INDUS_HEAP_MB" => "64" }
+  command = if engine == "cruby"
+    ["bundle", "exec", "ruby", driver]
+  else
+    # Bundler is a build-time dependency resolver here, not a replacement
+    # execution engine. The selected Ruby sources are still compiled by Indus.
+    paths, status = Open3.capture2("timeout", "-k", "2", "30", "bundle", "exec", "ruby",
+      "-e", 'puts $LOAD_PATH', chdir: app)
+    abort "could not resolve the application bundle" unless status.success?
+    env["INDUS_LOAD_PATH"] = [ENV["INDUS_LOAD_PATH"], *paths.lines.map(&:strip)].compact.join(File::PATH_SEPARATOR)
+    [RbConfig.ruby, compiler, driver, "--check"]
+  end
+  warn "#{engine}: #{stage} (#{engine == 'indus' ? 'compile only' : 'execute'})"
+  # POSIX timeout owns the process group; never kill other compiler sessions.
+  success = system(env,
+    "timeout", "-k", "2", "30", *command, chdir: app)
+  exit(success ? 0 : ($?.exitstatus || 1))
+end
