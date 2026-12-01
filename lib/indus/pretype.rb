@@ -103,7 +103,7 @@ module Indus
           when Prism::NilNode then :nil
           when Prism::SelfNode then klass
           when Prism::ArrayNode then [:array, n.elements.map { expr(_1, env, klass, fkey) }.reduce(nil) { join(_1, _2) }]
-          when Prism::HashNode
+          when Prism::HashNode, Prism::KeywordHashNode # (bare `k: v` arguments reach a plain parameter as a Hash)
             ks = vs = nil
             n.elements.each { |e| next unless e.is_a?(Prism::AssocNode); ks = join(ks, expr(e.key, env, klass, fkey)); vs = join(vs, expr(e.value, env, klass, fkey)) }
             [:hash, ks, vs]
@@ -242,6 +242,7 @@ module Indus
         elsif %i[min_by max_by first].include?(n.name) && (n.name != :first || akinds.empty?) then (recv.is_a?(Array) && recv[0] == :array ? recv[1] : nil)
         elsif recv.is_a?(Array) && recv[0] == :hash then (%i[select reject compact filter find_all slice except merge_blk sort_by_h].include?(n.name) ? recv : [:array, nil])
         elsif %i[select reject sort reverse uniq compact first take drop shuffle].include?(n.name) && recv.is_a?(Array) then recv
+        elsif %i[map collect flat_map filter_map].include?(n.name) && blk && blk.body.is_a?(Prism::StatementsNode) && (bk = @kind[blk.body.body.last]) && bk.is_a?(Symbol) && @classes[bk] then [:array, bk] # a map building objects: an array of that class
         else [:array, nil] end
       when :group_by, :tally, :to_h, :transform_values, :transform_keys, :merge, :invert, :each_with_object, :slice, :except, :filter_map_h, :keep_if, :delete_if, :clear, :store
         if n.name == :each_with_object then (akinds[0].is_a?(Array) ? akinds[0] : nil)

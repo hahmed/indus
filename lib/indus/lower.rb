@@ -2210,6 +2210,21 @@ module Indus
         nv = expr(name)
         nv = emit(:call, [demand(:__str_to_sym), nv]) if name.is_a?(Prism::StringNode) || name.is_a?(Prism::InterpolatedStringNode) || kind_of(name) == :str # a computed name: its symbol (Types converts a str-typed name too)
         @classes.each_value { |k| (k.methods.keys + k.readers.keys + k.writers.keys).each { sym_id(_1.to_s) } } # every method name is a symbol the table knows: a computed name interns to the same id
+        if rest.size == 1 && rest[0].is_a?(Prism::SplatNode) # send(name, *args): the arity is the array's length at run time -- one switch per arity 0..3
+          arr = rest[0].expression ? expr(rest[0].expression) : @locals.fetch(lname(:__rest))
+          len = emit(:alen, [arr])
+          mb = @f.new_block(:sendmerge); results = []
+          (0..3).each do |k|
+            tb = @f.new_block(:sendarm); nxt = @f.new_block(:sendtest) # test k in the current block, the arm in its own, the next test in its own
+            emit(:condbr, [emit(:cmp, [len, const(k)], :eq), tb, nxt])
+            @cur = tb
+            vals = (0...k).map { |j| emit(:idx, [arr, const(j)]) }
+            r = emit(:dsend, [nv, recv_v, *vals]); results << [@cur, r]; emit(:br, [mb])
+            @cur = nxt
+          end
+          emit(:call, [demand(:__raise_arg_error), emit(:sconst, ["send(*args): more than 3 arguments"])]); results << [@cur, nil_const]; emit(:br, [mb])
+          @cur = mb; ph = mb.phi; ph.args = results; return ph
+        end
         return emit(:dsend, [nv, recv_v, *rest.map { expr(_1) }]) # switch over the class's methods
       end
       if %i[unpack unpack1].include?(n.name) && args.size == 1 && n.receiver && (kind_of(n.receiver) == :str || n.receiver.is_a?(Prism::StringNode))
