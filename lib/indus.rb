@@ -42,7 +42,9 @@ module Indus
   # require_relative "x" / require "./x" splice the file in, once, where the call is (a
   # program is one compilation unit). require of a library name: a few are built in (set is
   # a prelude class; json/time... are not), the rest refuse with the name.
-  BUILTIN_LIBS = %w[set].freeze # the prelude's own versions
+  # `thread` exposes the existing Thread subset; it does not enable Mutex,
+  # Queue, or other interleaving-dependent operations (those still refuse).
+  BUILTIN_LIBS = %w[set thread].freeze # compiler/prelude implementations
   # `require "x"` resolves like CRuby: the prelude's builtins, then the pure-Ruby standard library
   # (RbConfig's rubylibdir) and $LOAD_PATH entries (INDUS_LOAD_PATH, colon-separated). The library
   # is compiled as user code: the compiler takes it or refuses at a line.

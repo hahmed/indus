@@ -94,6 +94,15 @@ class RequireExpansionTest < Minitest::Test
     end
   end
 
+  def test_thread_library_does_not_enable_fake_locks
+    source = Indus.expand_requires("require 'thread'\n", Dir.pwd)
+    assert_equal "true\n", source
+    error = assert_raises(RuntimeError) do
+      Indus.compile("require 'thread'\nMutex.new\n")
+    end
+    assert_includes error.message, "interleaving is not supported"
+  end
+
   def test_missing_library_does_not_dump_entire_load_path
     error = assert_raises(Indus::RequireError) do
       Indus.expand_requires("require 'indus_nonexistent_dependency_92847'\n", Dir.pwd)
