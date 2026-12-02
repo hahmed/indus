@@ -19,7 +19,7 @@ class ContextTest < Minitest::Test
     assert status.success?, err
     # The raw address changes: the retained string was relocated, not merely
     # kept alive by disabling collection or pinning the suspended stack's heap.
-    assert_equal "42\n123-held\ntrue\n1\n", out
+    assert_equal "42\n123-held\ntrue\n1\ncannot resume completed context\n", out
     assert_match(/after [1-9][0-9]* collections/, err)
   end
 

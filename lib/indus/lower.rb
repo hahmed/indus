@@ -2976,6 +2976,7 @@ module Indus
       when :__sys_creat then emit(:sys, [:creat, expr(args[0]), expr(args[1])]) # creat(path, mode) = open(path, O_WRONLY|O_CREAT|O_TRUNC, mode), not variadic
       when :__sys_read then emit(:sys, [:read, expr(args[0]), expr(args[1]), expr(args[2])])
       when :__sys_write then emit(:sys, [:write, expr(args[0]), expr(args[1]), expr(args[2])])
+      when :__sys_mprotect then emit(:sys, [:mprotect, *args.map { expr(_1) }])
       when :__sys_close then emit(:sys, [:close, expr(args[0])])
       when :__sys_unlink then emit(:sys, [:unlink, expr(args[0])])
       when :__sys_exit then emit(:sys, [:exit, expr(args[0])])

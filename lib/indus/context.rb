@@ -1,4 +1,4 @@
-# Low-level arm64 coroutine context. No Ruby/GC/scheduler policy lives here.
+# arm64 coroutine switching plus the GC/handler bookkeeping at runtime entry.
 module Indus
   module Context
     INTEGER_REGISTERS = (19..30).to_a.freeze
@@ -10,12 +10,22 @@ module Indus
     REGISTRY_OFFSET = BYTES
     HANDLER_OFFSET = BYTES + 16
     FRAME_OFFSET = BYTES + 32
-    RECORD_BYTES = BYTES + 48
+    RECORD_BYTES = BYTES + 80 # includes stack mapping, length and fixed resumer
 
     # Internal runtime entry: records must be nonmoving and registered separately.
     # Its synthetic child frame lets the collector map the suspended caller.
     def self.emit_runtime_switch(asm)
       asm.label(:__runtime_context_switch)
+      # 0 created, 1 completed, 2 running, 3 suspended.
+      asm.ldr_off(9, 0, BYTES + 24)
+      asm.cmpi(9, 1)
+      completed = asm.uniq
+      asm.bcond(:eq, completed)
+      asm.mov_imm(9, 3)
+      asm.str_off(9, 0, BYTES + 24)
+      asm.label(completed)
+      asm.mov_imm(9, 2)
+      asm.str_off(9, 1, BYTES + 24)
       asm.str_off(29, 0, FRAME_OFFSET)
       asm.str_off(30, 0, FRAME_OFFSET + 8)
       asm.addi(9, 0, FRAME_OFFSET)

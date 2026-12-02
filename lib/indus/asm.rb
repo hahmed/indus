@@ -7,8 +7,8 @@ module Indus
 
     # syscall numbers for the file primitives and the clock
     SYSCALLS = {
-      linux:  { open: 56, creat: nil, read: 63, write: 64, close: 57, unlink: 35, exit: 93, clock_gettime: 113 }, # open/unlink are *at variants
-      darwin: { open: 5, creat: nil, read: 3, write: 4, close: 6, unlink: 10, exit: 1, clock_gettime: nil },
+      linux:  { open: 56, creat: nil, read: 63, write: 64, close: 57, unlink: 35, exit: 93, clock_gettime: 113, mprotect: 226 }, # open/unlink are *at variants
+      darwin: { open: 5, creat: nil, read: 3, write: 4, close: 6, unlink: 10, exit: 1, clock_gettime: nil, mprotect: 74 },
     }.freeze
     def initialize
       @words, @labels, @fixups, @data, @seams = [], {}, [], [], []

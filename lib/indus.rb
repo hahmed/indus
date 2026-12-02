@@ -37,7 +37,7 @@ module Indus
 
   # standalone: nil (run in-process via libc write), :darwin or :linux
   PRELUDE_GC = File.read(File.join(__dir__, "indus/rt/gc.rb"))
-  PRELUDE_CORE = %w[grisu core big format enum libm regex pack].map { File.read(File.join(__dir__, "indus/rt/#{_1}.rb")) }.join("\n")
+  PRELUDE_CORE = %w[grisu core big format enum libm regex pack context].map { File.read(File.join(__dir__, "indus/rt/#{_1}.rb")) }.join("\n")
 
   # require_relative "x" / require "./x" splice the file in, once, where the call is (a
   # program is one compilation unit). require of a library name: a few are built in (set is
@@ -148,11 +148,11 @@ module Indus
     asm.gc_table = GC::Table.new(lower.classes)
     asm.write_addr = Metal::LIBC["write"].to_i unless standalone
     (asm.mmap_addr = Metal::LIBC["mmap"].to_i; asm.munmap_addr = Metal::LIBC["munmap"].to_i) unless standalone
-    asm.libm = %i[sin cos pow cbrt hypot log2 log10 log exp atan2 atan tan asin acos clock_gettime open creat read write close unlink exit].to_h { [_1, Metal::LIBC[_1.to_s].to_i] } unless standalone
+    asm.libm = %i[sin cos pow cbrt hypot log2 log10 log exp atan2 atan tan asin acos clock_gettime open creat read write close unlink exit mprotect].to_h { [_1, Metal::LIBC[_1.to_s].to_i] } unless standalone
     asm.os = standalone
     asm.emit_start_linux if standalone == :linux
     funcs.each { Codegen.new(asm, lower.classes, funcs).func(_1) }
-    Context.emit_runtime_switch(asm) if funcs.any? { |f| f.all.any? { |i| i.op == :context_switch } }
+    Context.emit_runtime_switch(asm) if funcs.any? { |f| f.all.any? { |i| i.op == :context_switch || (i.op == :adrlbl && i.args[0] == :__context_bootstrap) } }
     asm.emit_runtime_blob
     asm.emit_overflow_trap
     asm.emit_gc_tables if GC.enabled?
