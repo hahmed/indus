@@ -4,6 +4,25 @@ require_relative "../../lib/indus"
 require_relative "../../lib/indus/context"
 
 class ContextTest < Minitest::Test
+  def test_raw_context_entry_refuses_pointer_result
+    error = assert_raises(RuntimeError) do
+      Indus.compile('def entry(a, b, c); "not a raw word"; end; __context_entry(:entry)')
+    end
+    assert_includes error.message, "raw-word result"
+  end
+
+  def test_suspended_compiled_frame_is_relocated_by_collection_on_another_stack
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    program = File.expand_path("../fixtures/context/suspended_roots.rb", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, program)
+    assert status.success?, err
+    # The raw address changes: the retained string was relocated, not merely
+    # kept alive by disabling collection or pinning the suspended stack's heap.
+    assert_equal "42\n123-held\ntrue\n1\n", out
+    assert_match(/after [1-9][0-9]* collections/, err)
+  end
+
   def test_compiled_switch_spills_live_roots_and_resumes_its_context
     source = <<~RUBY
       record = __mmap(4096)

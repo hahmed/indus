@@ -1039,7 +1039,7 @@ module Indus
         f.all.each do |i|
           case i.op
           when :pcall, :sendsw then i.args[0].each { |(_, kind, payload)| read[payload] = true if kind == :call }
-          when :dsend then i.args.each { read[_1] = true if _1.is_a?(Func) }
+          when :dsend, :adrlbl then i.args.each { read[_1] = true if _1.is_a?(Func) }
           when :to_s, :puts_v, :p_v, :print_v, :inspect_v then read_name[:to_s] = read_name[:inspect] = true # printing an object calls its to_s / inspect once the types say so
           when :alen then read_name[:length] = read_name[:size] = true # a length guessed builtin may turn out to be an object's method
           when :apop then read_name[:pop] = true

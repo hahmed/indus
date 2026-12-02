@@ -338,7 +338,15 @@ module Indus
         when :wsub then @asm.sub(d, reg(i.args[0]), reg(i.args[1], 9))
         when :rawmmap then @asm.mov(0, reg(i.args[0], 0)); @asm.bl(:rt_mmap); @asm.mov(d, 0)
         when :rawmunmap then @asm.mov(0, reg(i.args[0], 0)); @asm.mov(1, reg(i.args[1], 1)); @asm.bl(:rt_munmap); @asm.mov(d, 0)
-        when :adrlbl then @asm.adr(d, i.args[0])
+        when :adrlbl
+          target = i.args[0]
+          if target.is_a?(Func)
+            unless target.ptypes == [:int, :int, :int] && target.rtype == :int
+              raise "context entries need three raw-word parameters and a raw-word result"
+            end
+            target = target.name
+          end
+          @asm.adr(d, target)
         when :hsave then @asm.mov(d, Asm::HEAP)        # tier 1: remember the bump pointer
         when :gc_now then (GC.enabled? && !@f.name.to_s.start_with?("__gc")) ? @asm.bl(:rt_gc) : nil # GC.start: the safepoint before this instruction stored the live pointers; collect unconditionally
         when :gcepoch then @asm.ldr_off(d, Asm::GBASE, @asm.global(:__gc_count)) # ...and the collection count it is valid for

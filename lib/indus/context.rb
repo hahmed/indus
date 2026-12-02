@@ -36,6 +36,22 @@ module Indus
       asm.ldr(30, 0)
       asm.add_sp(16)
       asm.ret
+      asm.label(:__context_bootstrap)
+      asm.mov_imm(9, 0)
+      asm.str_off(9, 19, REGISTRY_OFFSET + 8)
+      asm.ldr_off(9, 19, HANDLER_OFFSET)
+      asm.str_off(9, Asm::GBASE, asm.global(:__try_top))
+      asm.ldr_off(Asm::HEAP, Asm::GBASE, asm.global(:__context_heap))
+      asm.mov(1, 19)
+      asm.mov(2, 20)
+      asm.blr(21) # internal entry ABI: transfer word, own record, resumer record
+      asm.mov(2, 0)
+      asm.mov_imm(9, 1)
+      asm.str_off(9, 19, BYTES + 24) # completion flag; owner may now release the stack
+      asm.mov(0, 19)
+      asm.mov(1, 20)
+      asm.bl(:__runtime_context_switch)
+      asm.emit(0xD4200000) # an ended context must never be resumed
       emit_switch(asm)
     end
 

@@ -2981,6 +2981,13 @@ module Indus
       when :__sys_exit then emit(:sys, [:exit, expr(args[0])])
       when :__salloc then emit(:salloc, [expr(args[0])])                    # a fresh string of n bytes, contents undefined
       when :__st then (a = expr(args[0]); v = expr(args[1]); emit(:rawst, [a, v]); v)
+      when :__context_bootstrap then emit(:adrlbl, [:__context_bootstrap])
+      when :__context_entry
+        raise "__context_entry needs a literal function name" unless args.size == 1 && args[0].is_a?(Prism::SymbolNode)
+        entry = demand(args[0].unescaped.to_sym)
+        raise "context entries take three raw words" unless entry.params.size == 3
+        entry.ptypes = [:int, :int, :int]
+        emit(:adrlbl, [entry])
       when :__context_switch
         raise "__context_switch needs outgoing, incoming and transfer words" unless args.size == 3
         emit(:context_switch, args.map { expr(_1) })
