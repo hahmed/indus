@@ -1,4 +1,5 @@
 require "minitest/autorun"
+require "open3"
 
 # Exercise the runtime Ruby directly against synthetic memory and typed maps.
 class FrameScannerMemory
@@ -10,6 +11,7 @@ class FrameScannerMemory
     @forwarded = []
   end
 
+  def __gget_int(name) = @memory[5136]
   def __gbase = 5000
   def __ld(address) = @memory[address]
   def __ld32(address) = @memory[address]
@@ -73,6 +75,50 @@ class GCFramesTest < Minitest::Test
     @scanner.chain(2000, 3000, 12030)
     @scanner.scan(2000)
     assert_equal [[3024, 7, 6004]], @scanner.forwarded
+  end
+
+  def test_registry_scans_saved_chains_and_skips_active_stack
+    @scanner.chain(2000, 3000, 10050)
+    @scanner.chain(2100, 3100, 10075)
+    @scanner.__gc_stack_add(10000, 2000)
+    @scanner.__gc_stack_add(11000, 0)
+    @scanner.__gc_stack_add(12000, 2100)
+    @scanner.__gc_saved_frames(12000, 100, 200, 8000, 9000, 4000, 1000, 10000)
+    assert_equal [3124, 3024], @scanner.forwarded.map(&:first)
+    assert_equal 8032, @scanner.memory[5072]
+  end
+
+  def test_duplicate_registration_does_not_form_a_cycle
+    @scanner.__gc_stack_add(10000, 2000)
+    @scanner.__gc_stack_add(10000, 2100)
+    assert_equal 10000, @scanner.__gget_int(:__gc_stacks)
+    assert_equal 0, @scanner.memory[10000]
+    assert_equal 2100, @scanner.memory[10008]
+  end
+
+  def test_registry_unlinks_middle_head_and_tail_and_clears_records
+    [10000, 11000, 12000].each { |r| @scanner.__gc_stack_add(r, 2000) }
+    @scanner.__gc_stack_remove(11000)
+    assert_equal 10000, @scanner.memory[12000]
+    assert_equal 0, @scanner.memory[11008]
+    @scanner.__gc_stack_remove(12000)
+    assert_equal 10000, @scanner.__gget_int(:__gc_stacks)
+    @scanner.__gc_stack_remove(10000)
+    assert_equal 0, @scanner.__gget_int(:__gc_stacks)
+    assert_equal 0, @scanner.memory[10008]
+    @scanner.__gc_stack_remove(99999)
+    assert_equal 0, @scanner.__gget_int(:__gc_stacks)
+  end
+
+  def test_native_collector_handles_registered_inactive_stack_and_removal
+    source = "record = __mmap(4096); __gc_stack_add(record, 0); GC.start; " \
+      "__gc_stack_remove(record); GC.start; __munmap(record, 4096); puts 42"
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, "-e", source)
+    assert status.success?, err
+    assert_equal "42\n", out
+    assert_includes err, "after 2 collections"
   end
 
   def test_unknown_frame_stops_and_preserves_cursors

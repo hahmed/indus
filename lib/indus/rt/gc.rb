@@ -9,7 +9,7 @@
 #
 # Globals (byte offsets from __gbase): 8 limit, 16 from, 24 from_end,
 # 32 to, 40 to_end, 48 bitmap, 56 worklist, 64 count, 72/80 scratch,
-# 88 mmap fn, 96 chain of seam-compiled units' tables.
+# 88 mmap fn, 96 chain of seam-compiled units' tables, 136 saved-stack list.
 # Table layout: [ntypewords, types..., nframes, frames..., nglobals, globals...]
 # (32-bit words). types: [count, off_0.., descriptors]; a descriptor is
 #   [0]  STR       [1, elem_tid]  ARR       [2, k_tid, v_tid]  HASH
@@ -71,6 +71,13 @@ def __gc_run(fp)
   __gc_frames(fp, from, from_end, free, wtop, bitmap, tables, text)
   free = __ld(g + 72)
   wtop = __ld(g + 80)
+
+  saved = __ld(g + 136)
+  if saved != 0
+    __gc_saved_frames(saved, from, from_end, free, wtop, bitmap, tables, text)
+    free = __ld(g + 72)
+    wtop = __ld(g + 80)
+  end
 
   # ---- drain the worklist: scan copied objects' pointer fields
   while wtop > work
@@ -190,6 +197,59 @@ def __gc_frames(fp, from, from_end, free, wtop, bitmap, tables, text)
     end
   end
 
+  __st(g + 72, free)
+  __st(g + 80, wtop)
+  0
+end
+
+# Saved-stack records live outside the moving heap: [next, saved_fp].
+# The owner must unlink before releasing a stack or record, and clear saved_fp
+# while that stack is active (the active frame walk already covers it).
+def __gc_stack_add(record, fp)
+  __st(record + 8, fp)
+  head = __ld(__gbase + 136)
+  cursor = head
+  while cursor != 0
+    return 0 if cursor == record
+    cursor = __ld(cursor)
+  end
+  __st(record, head)
+  __st(__gbase + 136, record)
+  0
+end
+
+def __gc_stack_remove(record)
+  previous = 0
+  cursor = __ld(__gbase + 136)
+  while cursor != 0
+    following = __ld(cursor)
+    if cursor == record
+      if previous == 0
+        __st(__gbase + 136, following)
+      else
+        __st(previous, following)
+      end
+      __st(record, 0)
+      __st(record + 8, 0)
+      return 0
+    end
+    previous = cursor
+    cursor = following
+  end
+  0
+end
+
+def __gc_saved_frames(record, from, from_end, free, wtop, bitmap, tables, text)
+  g = __gbase
+  while record != 0
+    fp = __ld(record + 8)
+    if fp != 0
+      __gc_frames(fp, from, from_end, free, wtop, bitmap, tables, text)
+      free = __ld(g + 72)
+      wtop = __ld(g + 80)
+    end
+    record = __ld(record)
+  end
   __st(g + 72, free)
   __st(g + 80, wtop)
   0
