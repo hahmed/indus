@@ -121,6 +121,15 @@ class GCFramesTest < Minitest::Test
     assert_includes err, "after 2 collections"
   end
 
+  def test_saved_record_capture_is_forwarded_without_a_suspended_stack
+    @scanner.memory[10080] = 900
+    @scanner.memory[10088] = 7
+    @scanner.__gc_saved_frames(10000, 100, 200, 8000, 9000, 4000, 1000, 10000)
+    assert_equal [[10080, 7, 1004]], @scanner.forwarded
+    assert_equal 1000, @scanner.memory[10080]
+    assert_equal 8016, @scanner.memory[5072]
+  end
+
   def test_unknown_frame_stops_and_preserves_cursors
     @scanner.chain(2000, 3000, 99999)
     @scanner.scan(2000)

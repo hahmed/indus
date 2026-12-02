@@ -85,7 +85,7 @@ module Indus
         when :box, :mkbuf, :raise then mark.(i.args[0]) # a tagged value / a cell's content / an exception is tracked no further
         when :aset then mark.(i.args[2])
         when :hset then mark.(i.args[1]); mark.(i.args[2])
-        when :gset then mark.(i.args[1])
+        when :gset, :context_capture then mark.(i.args[1])
         when :ret then mark.(i.args[0]) if with_ret
         when :call
           callee, *args = i.args
@@ -185,7 +185,7 @@ module Indus
         when :aset, :hset
           a, k, v = i.args
           into.(a) if heap?(ty(f, v)) || (i.op == :hset && heap?(ty(f, k)))
-        when :gset then so = true if heap?(ty(f, i.args[1]))
+        when :gset, :context_capture then so = true if heap?(ty(f, i.args[1]))
         when :call
           callee, *args = i.args
           so ||= callee.stores_other.nil? || callee.stores_other
@@ -318,7 +318,7 @@ module Indus
             end
             return nil if i.op == :hset && heap?(ty(f, k)) && !own[o]
             if %i[aset hset].include?(i.op) && !own[o] && !fresh[o] then grown << i end # may have reallocated the container
-          when :gset then return nil if heap?(ty(f, i.args[1]))
+          when :gset, :context_capture then return nil if heap?(ty(f, i.args[1]))
           when :ret then return nil if heap?(ty(f, i.args[0]))
           when :call
             callee, *args = i.args

@@ -223,6 +223,7 @@ module Indus
     extra.reject! { |g| g.params.each_index.any? { |k| g.ptypes[k].nil? } && g.all.any? { |i| %i[eputs_v puts_v p_v].include?(i.op) } }
     $stderr.puts "seam extras: #{extra.map(&:name).inspect}" if ENV["SEAM_LOG"]
     [f, *extra].each do |g|
+      raise "context captures in runtime-compiled code need per-unit type maps" if g.all.any? { |i| i.op == :context_capture }
       g.all.each { |i| raise RequireError, i.load_refusal if i.load_refusal }
       Passes.run(g)
     end

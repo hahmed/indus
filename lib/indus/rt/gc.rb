@@ -202,7 +202,8 @@ def __gc_frames(fp, from, from_end, free, wtop, bitmap, tables, text)
   0
 end
 
-# Saved-stack records live outside the moving heap: [next, saved_fp].
+# Saved-stack records live outside the moving heap. Besides next/saved_fp,
+# offsets 80/88 hold an optional captured-object slot and its static type id.
 # The owner must unlink before releasing a stack or record, and clear saved_fp
 # while that stack is active (the active frame walk already covers it).
 def __gc_stack_add(record, fp)
@@ -242,6 +243,12 @@ end
 def __gc_saved_frames(record, from, from_end, free, wtop, bitmap, tables, text)
   g = __gbase
   while record != 0
+    capture_slot = record + 80
+    if __ld(capture_slot) != 0
+      __gc_forward(capture_slot, __ld(record + 88), from, from_end, free, wtop, bitmap, tables + 4)
+      free = __ld(g + 72)
+      wtop = __ld(g + 80)
+    end
     fp = __ld(record + 8)
     if fp != 0
       __gc_frames(fp, from, from_end, free, wtop, bitmap, tables, text)

@@ -10,7 +10,7 @@ module Indus
     REGISTRY_OFFSET = BYTES
     HANDLER_OFFSET = BYTES + 16
     FRAME_OFFSET = BYTES + 32
-    RECORD_BYTES = BYTES + 80 # includes stack mapping, length and fixed resumer
+    RECORD_BYTES = BYTES + 96 # includes ownership fields and typed closure root
 
     # Internal runtime entry: records must be nonmoving and registered separately.
     # Its synthetic child frame lets the collector map the suspended caller.

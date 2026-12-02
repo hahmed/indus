@@ -24,6 +24,16 @@ class ContextTest < Minitest::Test
     assert_includes err, "after 1 collections"
   end
 
+  def test_context_owned_closure_and_its_fields_are_relocated_after_creator_returns
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    program = File.expand_path("../fixtures/context/captured_closure.rb", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, program)
+    assert status.success?, err
+    assert_equal "true\n11\n", out
+    assert_includes err, "after 1 collections"
+  end
+
   def test_raw_context_entry_refuses_pointer_result
     error = assert_raises(RuntimeError) do
       Indus.compile('def entry(a, b, c); "not a raw word"; end; __context_entry(:entry)')

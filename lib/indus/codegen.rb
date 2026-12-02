@@ -597,6 +597,14 @@ module Indus
             raw_syscall(name, a); @asm.mov(d, 0)
           end
         when :eputs_str then @asm.mov(0, reg(i.args[0], 0)); @asm.bl(:rt_eputs_str)
+        when :context_capture
+          record, value = i.args
+          raise "context capture must be a typed heap object" unless GC.pointer?(value.ty)
+          @asm.mov(9, reg(record, 9))
+          @asm.str_off(reg(value, 16), 9, 256)
+          @asm.mov_imm(16, GC.enabled? ? @asm.gc_table.tid(value.ty) : -1)
+          @asm.str_off(16, 9, 264)
+          @asm.mov_imm(d, 0)
         when :context_switch
           i.args.each_with_index { |v, k| @asm.mov(k, reg(v, k)) }
           @asm.bl(:__runtime_context_switch)

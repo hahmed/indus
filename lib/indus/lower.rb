@@ -2982,6 +2982,9 @@ module Indus
       when :__sys_exit then emit(:sys, [:exit, expr(args[0])])
       when :__salloc then emit(:salloc, [expr(args[0])])                    # a fresh string of n bytes, contents undefined
       when :__st then (a = expr(args[0]); v = expr(args[1]); emit(:rawst, [a, v]); v)
+      when :__context_capture
+        raise "__context_capture needs a record and captured object" unless args.size == 2
+        emit(:context_capture, args.map { expr(_1) })
       when :__context_bootstrap then emit(:adrlbl, [:__context_bootstrap])
       when :__context_entry
         raise "__context_entry needs a literal function name" unless args.size == 1 && args[0].is_a?(Prism::SymbolNode)
