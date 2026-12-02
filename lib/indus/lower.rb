@@ -1096,7 +1096,11 @@ module Indus
         case st
         when Prism::DefNode
           next if st.receiver.is_a?(Prism::SelfNode) # Owner.m, registered above
-          if yields?(st) then @yielders[st.name] = [k, st]; next end # inlined only
+          if yields?(st)
+            @yielders[st.name] = [k, st]
+            (@class_yielders ||= {})[[k.name, st.name]] = [k, st]
+            next # inlined only
+          end
           ps = st.parameters
           f = Func.new(:"#{k.name}##{st.name}#{k.methods[st.name] ? "'" * (1 + k.methods[st.name].name.to_s.count("'")) : ""}", 1 + def_param_names(st).size)
           f.rest = true if ps&.rest.is_a?(Prism::RestParameterNode)
@@ -1134,7 +1138,10 @@ module Indus
           else
             new_name = st.new_name.unescaped.to_sym; old_name = st.old_name.unescaped.to_sym
           end
-          if (y = @yielders[old_name]) then @yielders[new_name] = y
+          if (y = @class_yielders&.[]([k.name, old_name]))
+            @yielders[new_name] = y
+            @class_yielders[[k.name, new_name]] = y
+          elsif (y = @yielders[old_name]) then @yielders[new_name] = y
           elsif (m = k.methods[old_name])
             # the alias names the body as it is now; a later `def old` makes old a patchable slot pointing at the new version,
             # so the alias must not go through that slot: a non-patchable copy bound to the current (latest) version
@@ -3517,12 +3524,12 @@ module Indus
           return hash_each(expr(recv), params, body, n.name == :map)
         end
         k = recv ? kind_of(recv) : (@klass&.name) # receiverless: self
-        y = @yielders[n.name]
+        y = yielder_for(n.name, recv)
         return inline_yielder(y, recv, args, params, body) if y && k.is_a?(Symbol) && @classes[k] && y[0] && (k == y[0].name || y[0].name.nil?)
         return inline_yielder(y, recv, args, params, body) if y && k.nil? && recv.nil?
         array_loop(expr(recv), n.name, params, body)
       else
-        y = @yielders[n.name]
+        y = yielder_for(n.name, recv)
         y ||= @yielders[:"#{recv.name}.#{n.name}"] if recv.is_a?(Prism::ConstantReadNode) # Owner.m { }: a yielding class method
         y ||= @yielders[:"#{@owner}.#{n.name}"] if recv.nil? && @owner
         y or raise "block passed to #{n.name}, which has no yield"
@@ -3772,6 +3779,21 @@ module Indus
         elsif r.op == :phi then r # a `break v` left the loop with v
         else kind == :each ? arr : r end
       end
+    end
+
+    def yielder_for(name, receiver)
+      kind = receiver ? kind_of(receiver) : @klass&.name
+      klass = @classes[kind] if kind.is_a?(Symbol)
+      while klass
+        candidate = @class_yielders&.[]([klass.name, name])
+        return candidate if candidate
+        klass = klass.superclass
+      end
+      candidates = (@class_yielders || {}).select { |(owner, method), _| method == name }.values
+      if candidates.size > 1 && kind.nil?
+        raise "ambiguous yielding method #{name}: receiver class is not known"
+      end
+      @yielders[name]
     end
 
     def inline_yielder((klass, d), recv, args, params, body)

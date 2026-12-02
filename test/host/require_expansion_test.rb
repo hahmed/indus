@@ -3,6 +3,24 @@ require "tmpdir"
 require_relative "../../lib/indus"
 
 class RequireExpansionTest < Minitest::Test
+  def test_compiler_libraries_precede_host_libraries_without_losing_user_paths
+    previous_path = ENV["INDUS_LOAD_PATH"]
+    previous_cache = Indus.instance_variable_get(:@load_path)
+    Dir.mktmpdir do |dir|
+      File.write("#{dir}/monitor.rb", "require 'must_not_load_native_monitor'\n")
+      File.write("#{dir}/custom_dependency.rb", "puts 4242\n")
+      ENV["INDUS_LOAD_PATH"] = dir
+      Indus.instance_variable_set(:@load_path, nil)
+      monitor = Indus.expand_requires("require 'monitor'", dir)
+      assert_includes monitor, "class Monitor"
+      refute_includes monitor, "must_not_load_native_monitor"
+      assert_includes Indus.expand_requires("require 'custom_dependency'", dir), "puts 4242"
+    end
+  ensure
+    ENV["INDUS_LOAD_PATH"] = previous_path
+    Indus.instance_variable_set(:@load_path, previous_cache)
+  end
+
   def test_nested_failure_reports_dependency_chain
     Dir.mktmpdir do |dir|
       File.write("#{dir}/outer.rb", "require_relative 'inner'\n")

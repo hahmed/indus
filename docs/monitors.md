@@ -13,9 +13,19 @@ release the existing owner's lock.
 
 Contended `enter` raises an explicit NotImplementedError: there is no scheduler
 to block and wake the caller yet. `try_enter` correctly returns false under
-contention. `new_cond` refuses for the same scheduling limitation. MonitorMixin
-and Thread::ConditionVariable are not implemented. Do not use this subset as a
+contention. `new_cond` refuses for the same scheduling limitation.
+Thread::ConditionVariable is not implemented. Do not use this subset as a
 substitute for native-thread synchronization.
+
+Classes may include MonitorMixin for delegated ownership/query methods and
+`synchronize`/`mon_synchronize`. Its default initializer accepts no arguments;
+a custom initializer must call `mon_initialize` itself. Reinitialization raises
+ThreadError. Extending existing objects, duplication-specific initialization,
+and condition variables remain unsupported.
+
+Indus's standard-library implementations resolve before INDUS_LOAD_PATH so a
+host installation's native extension wrapper cannot shadow them. Additional
+user and application dependencies still resolve through INDUS_LOAD_PATH.
 
 The owner is retained as a typed Fiber reference, not just a raw stack address:
 a completed owner's unmapped stack address must never confer ownership on a

@@ -9,6 +9,7 @@ class MonitorTest < Minitest::Test
     fibers.define_singleton_method(:current) { context.new(Fiber.current.object_id) }
     namespace.const_set(:Fiber, fibers)
     namespace.module_eval(File.read(File.expand_path("../../lib/indus/stdlib/monitor.rb", __dir__)))
+    @namespace = namespace
     @monitor = namespace.const_get(:Monitor).new
     @thread_error = namespace.const_get(:ThreadError)
   end
@@ -63,6 +64,20 @@ class MonitorTest < Minitest::Test
       "timeout", "-k", "2", "20", compiler, "-e", source)
     assert status.success?, err
     assert_equal "contended Monitor.enter requires scheduling; not supported yet\ntrue\nfalse\n", out
+  end
+
+  def test_included_mixin_initializes_and_unlocks
+    klass = Class.new
+    klass.include(@namespace.const_get(:MonitorMixin))
+    object = klass.new
+    assert_equal 42, object.synchronize { 42 }
+    refute object.mon_locked?
+    assert object.mon_try_enter
+    assert object.mon_owned?
+    object.mon_exit
+    assert_raises(@thread_error) { object.send(:mon_initialize) }
+    assert_raises(RuntimeError) { object.mon_synchronize { raise "release" } }
+    refute object.mon_locked?
   end
 
   def test_condition_variables_refuse

@@ -58,3 +58,42 @@ class Monitor
     raise NotImplementedError, "Monitor condition variables require scheduling; not supported yet"
   end
 end
+
+module MonitorMixin
+  def initialize
+    super
+    mon_initialize
+  end
+
+  def mon_initialize
+    @mon_data ||= nil
+    raise ThreadError, "already initialized" unless @mon_data.nil?
+    @mon_data = Monitor.new
+  end
+
+  def mon_try_enter = @mon_data.try_enter
+  def try_mon_enter = @mon_data.try_enter
+  def mon_enter = @mon_data.enter
+  def mon_exit = @mon_data.exit
+  def mon_locked? = @mon_data.mon_locked?
+  def mon_owned? = @mon_data.mon_owned?
+  def mon_check_owner = @mon_data.mon_check_owner
+  def new_cond = @mon_data.new_cond
+
+  def mon_synchronize
+    @mon_data.enter
+    begin
+      yield
+    ensure
+      @mon_data.exit
+    end
+  end
+  def synchronize
+    @mon_data.enter
+    begin
+      yield
+    ensure
+      @mon_data.exit
+    end
+  end
+end

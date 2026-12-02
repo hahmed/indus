@@ -53,7 +53,7 @@ module Indus
       require "rbconfig"
       gems = Dir[File.join(Gem.default_dir, "gems", "*", "lib")].sort # the bundled gems' pure-Ruby parts (abbrev, benchmark, ostruct, erb, ...)
       # lib/indus/stdlib first: Indus's own versions of files CRuby generates or implements in C (rbconfig, ...)
-      (ENV["INDUS_LOAD_PATH"].to_s.split(":") + [File.join(__dir__, "indus", "stdlib"), RbConfig::CONFIG["rubylibdir"], *gems]).reject(&:empty?)
+      ([File.join(__dir__, "indus", "stdlib")] + ENV["INDUS_LOAD_PATH"].to_s.split(":") + [RbConfig::CONFIG["rubylibdir"], *gems]).reject(&:empty?).uniq
     end
   end
   class RequireError < StandardError; end
