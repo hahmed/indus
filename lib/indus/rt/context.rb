@@ -37,6 +37,14 @@ def __context_resume(own, target, word)
   __context_switch(own, target, word)
 end
 
+def __context_yield(own, word)
+  parent = __ld(own + 240)
+  raise RuntimeError, "cannot yield without a resumer" if parent == 0
+  raise RuntimeError, "only a running context can yield" if __ld(own + 200) != 2
+  raise RuntimeError, "resumer is not suspended" if __ld(parent + 200) != 3
+  __context_switch(own, parent, word)
+end
+
 def __context_release(record)
   state = __ld(record + 200)
   raise RuntimeError, "cannot release live context" if state == 2 || state == 3

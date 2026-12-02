@@ -50,6 +50,17 @@ class ContextOwnerTest < Minitest::Test
       assert_empty owner.registered
     end
   end
+  def test_yield_requires_running_child_and_suspended_resumer
+    record = @owner.__context_create(123, 456, 4096)
+    assert_raises(RuntimeError) { @owner.__context_yield(record, 42) }
+    @owner.memory[record + 200] = 2
+    assert_raises(RuntimeError) { @owner.__context_yield(record, 42) }
+    @owner.memory[456 + 200] = 3
+    assert_equal 42, @owner.__context_yield(record, 42)
+    @owner.memory[record + 240] = 0
+    assert_raises(RuntimeError) { @owner.__context_yield(record, 42) }
+  end
+
   def test_live_contexts_cannot_be_released_or_resumed_while_running
     record = @owner.__context_create(123, 456, 4096)
     [2, 3].each do |state|
