@@ -1,5 +1,7 @@
 # Cooperative mechanism only; this is not the public Thread implementation.
 require "thread"
+require_relative "scheduled_mutex"
+require_relative "scheduled_monitor"
 
 class IndusTask
   attr_reader :fiber, :scheduler
@@ -68,10 +70,25 @@ class IndusScheduler
     nil
   end
 
-  def park
+  def mutex
+    check_root
+    IndusScheduledMutex.new(self)
+  end
+
+  def monitor
+    check_root
+    IndusScheduledMonitor.new(self)
+  end
+
+  def current_task
     task = @active
     raise ThreadError, "park outside an active task" if task.nil?
     raise ThreadError, "park from another fiber" unless task.fiber.equal?(Fiber.current)
+    task
+  end
+
+  def park
+    task = current_task
     task.state = :blocked
     @blocked += 1
     Fiber.yield

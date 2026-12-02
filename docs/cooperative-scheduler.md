@@ -31,8 +31,15 @@ Constraints:
   their Fibers outside the scheduler.
 - The scheduler retains task records for its lifetime, including completed
   records. It is not yet a bounded-memory long-running executor.
-- Locks do not use this mechanism yet; contended Mutex/Monitor operations still
-  refuse. Connecting wait queues and wakeups is the next step.
+- `scheduler.mutex` and `scheduler.monitor` create scheduler-aware subclasses
+  that reuse Mutex/Monitor ownership. Their contended acquisition parks the
+  current task. Release wakes one waiter; acquisition always rechecks ownership.
+  Recursive Monitor release wakes only when its depth reaches zero. Spurious
+  wakeups are safe. Plain Mutex/Monitor instances still refuse blocking.
+- A root Fiber can acquire an uncontended scheduled lock but cannot park on a
+  contended one. Run tasks or release the owner rather than blocking the root.
+- Condition-variable release/park/reacquire and public Thread integration remain
+  unimplemented. Lock wait queues are not a substitute for those protocols.
 
 Host tests: `ruby test/host/scheduler_test.rb`.
 Compiled CRuby comparisons: `test/check test/programs/scheduler_*.rb`.

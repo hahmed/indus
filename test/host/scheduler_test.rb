@@ -37,6 +37,56 @@ class SchedulerTest < Minitest::Test
     scheduler.run
   end
 
+  def test_mutex_waiters_park_and_only_one_wakes_per_release
+    scheduler = IndusScheduler.new
+    mutex = scheduler.mutex
+    events = []
+    scheduler.add(Fiber.new { mutex.lock; Fiber.yield; mutex.unlock })
+    first = scheduler.add(Fiber.new { mutex.synchronize { events << 1; Fiber.yield } })
+    second = scheduler.add(Fiber.new { mutex.synchronize { events << 2 } })
+    3.times { scheduler.step }
+    assert_equal :blocked, first.state
+    assert_equal :blocked, second.state
+    assert_empty events
+    scheduler.step
+    assert_equal :ready, first.state
+    assert_equal :blocked, second.state
+    scheduler.run
+    assert_equal [1, 2], events
+    refute mutex.locked?
+  end
+
+  def test_monitor_waits_for_outermost_release
+    scheduler = IndusScheduler.new
+    monitor = scheduler.monitor
+    scheduler.add(Fiber.new { monitor.enter; monitor.enter; Fiber.yield; monitor.exit; Fiber.yield; monitor.exit })
+    waiter = scheduler.add(Fiber.new { monitor.synchronize { assert monitor.mon_owned? } })
+    3.times { scheduler.step }
+    assert_equal :blocked, waiter.state
+    assert monitor.mon_locked?
+    scheduler.run
+    assert_equal :done, waiter.state
+    refute monitor.mon_locked?
+  end
+
+  def test_spurious_wakeup_rechecks_lock_without_duplicate_execution
+    scheduler = IndusScheduler.new
+    mutex = scheduler.mutex
+    mutex.lock
+    count = 0
+    task = scheduler.add(Fiber.new { mutex.synchronize { count += 1 } })
+    scheduler.step
+    assert_equal :blocked, task.state
+    assert scheduler.wake(task)
+    scheduler.step
+    assert_equal :blocked, task.state
+    assert_equal 0, count
+    mutex.unlock
+    scheduler.run
+    assert_equal 1, count
+    refute mutex.locked?
+  end
+
   def test_failure_preserves_error_and_restores_root
     scheduler = IndusScheduler.new
     root = Fiber.current
