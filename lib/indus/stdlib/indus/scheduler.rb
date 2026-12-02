@@ -1,0 +1,94 @@
+# Cooperative mechanism only; this is not the public Thread implementation.
+require "thread"
+
+class IndusTask
+  attr_reader :fiber, :scheduler
+  attr_accessor :state, :error
+  def initialize(fiber, scheduler)
+    @fiber = fiber
+    @scheduler = scheduler
+    @state = :ready
+    @error = nil
+  end
+end
+
+class IndusScheduler
+  def initialize
+    @root = Fiber.current
+    @ready = []
+    @tasks = []
+    @active = nil
+    @blocked = 0
+  end
+
+  def add(fiber)
+    check_root
+    raise ThreadError, "cannot add a dead fiber" unless fiber.alive?
+    @tasks.each do |existing|
+      raise ThreadError, "fiber already scheduled" if existing.fiber.equal?(fiber)
+    end
+    task = IndusTask.new(fiber, self)
+    @tasks << task
+    @ready << task
+    task
+  end
+
+  def step
+    check_root
+    return nil if @ready.empty?
+    task = @ready.shift
+    raise ThreadError, "invalid ready task" unless task.state == :ready
+    @active = task
+    task.state = :running
+    begin
+      task.fiber.resume
+      unless task.fiber.alive?
+        task.state = :done
+      end
+    rescue Exception => error
+      task.error = error
+      task.state = :done
+    ensure
+      @active = nil
+    end
+    if task.state == :running
+      task.state = :ready
+      @ready << task
+    end
+    task
+  end
+
+  def run
+    check_root
+    until @ready.empty?
+      task = step
+      raise task.error unless task.error.nil?
+    end
+    raise ThreadError, "scheduler deadlock: all remaining tasks are blocked" if @blocked != 0
+    nil
+  end
+
+  def park
+    task = @active
+    raise ThreadError, "park outside an active task" if task.nil?
+    raise ThreadError, "park from another fiber" unless task.fiber.equal?(Fiber.current)
+    task.state = :blocked
+    @blocked += 1
+    Fiber.yield
+    nil
+  end
+
+  def wake(task)
+    raise ThreadError, "task belongs to another scheduler" unless task.scheduler.equal?(self)
+    return false unless task.state == :blocked
+    task.state = :ready
+    @blocked -= 1
+    @ready << task
+    true
+  end
+
+  def check_root
+    raise ThreadError, "scheduler must run in its root fiber" unless @root.equal?(Fiber.current)
+    nil
+  end
+end

@@ -425,7 +425,10 @@ module Indus
                     c = split_on_nil(f, i, v, i.op == :p_v ? "nil" : "") { |ob| m = Inst.new(:mcall, [want, v]); m.block = ob; ob.insts << m; bind(f, m); m } # puts nil is a blank line
                   end
                 else
-                  c = Inst.new(:sconst, ["#<#{cs.first}>"]); c.ty = :str; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
+                  v = i.args[0]
+                  c = split_on_nil(f, i, v, i.op == :p_v ? "nil" : "") do |ob|
+                    text = Inst.new(:sconst, ["#<#{cs.first}>"]); text.ty = :str; text.block = ob; ob.insts << text; text
+                  end
                 end
                 i.args = [c]; i.op = i.op == :print_v ? :print_str : :puts_str; changed = true
               end
@@ -2066,7 +2069,16 @@ module Indus
       case kind
       when :fld_get then i.op = :fld_get; i.args = [recv, payload]
       when :fld_set then i.op = :fld_set; i.args = [recv, payload, args[0]]
-      when :call then i.op = :call; i.args = [payload, recv, *args]
+      when :call
+        missing = payload.params.size - 1 - args.size
+        if !payload.rest && missing > 0
+          defaults = @lower.optional_defaults(payload)
+          unless missing <= defaults.size && defaults.last(missing).none? { _1 == :unsupported }
+            raise "#{payload.name}: missing arguments or unsupported method defaults"
+          end
+          args += default_args(payload, i, args.size)
+        end
+        i.op = :call; i.args = [payload, recv, *args]
       when :missing # method_missing(name, *args): the name is a compile-time symbol, args packed
         i.op = :call; i.args = [payload, recv, sym_const(i, name), pack_args(i, args)]
       end
