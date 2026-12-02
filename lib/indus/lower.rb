@@ -2698,7 +2698,9 @@ module Indus
       elsif n.name == :chr && args.size == 1 && n.receiver then emit(:call, [demand(:__utf8_encode), expr(n.receiver)]) # n.chr("UTF-8") / n.chr(Encoding::UTF_8)
       elsif n.name == :chr && args.empty? && n.receiver then emit(:chr, [expr(n.receiver)])
       elsif n.name == :pass && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Thread then const(0) # no preemption: nothing to yield to
-      elsif %i[lock synchronize sleep].include?(n.name) || n.receiver.is_a?(Prism::ConstantReadNode) && %i[Mutex Queue].include?(n.receiver.name)
+      elsif %i[lock sleep].include?(n.name) && n.receiver && @classes[:Mutex]
+        emit(:mcall, [n.name, expr(n.receiver), *args.map { expr(_1) }])
+      elsif %i[lock synchronize sleep].include?(n.name) || n.receiver.is_a?(Prism::ConstantReadNode) && (n.receiver.name == :Queue || n.receiver.name == :Mutex && !@classes[:Mutex])
         raise "#{n.name}: threads run to completion at Thread.new here; anything that would observe interleaving is not supported"
       elsif n.name == :delete && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :File
         emit(:call, [demand(:__file_delete), expr(args[0])])
@@ -4826,7 +4828,11 @@ module Indus
     def p_one(a)
       if inline_inspect?(a) then emit(:puts_str, [inspect_str(a)])
       elsif class_valued?(a) then emit(:puts_v, [expr(a)]) # p x.class: the class name, unquoted (classes are names at run time)
-      else emit(:p_v, [expr(a)]) end       # inspect form: strings quoted, nil as "nil"
+      else
+        value = expr(a)
+        emit(:p_v, [value]) # printing has no SSA result; Ruby p returns its argument
+        value
+      end
     end
 
     # the string Array#inspect builds: "[" + elements.inspect.join(", ") + "]"

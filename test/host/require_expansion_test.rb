@@ -112,11 +112,12 @@ class RequireExpansionTest < Minitest::Test
     end
   end
 
-  def test_thread_library_does_not_enable_fake_locks
+  def test_thread_library_exposes_bounded_mutex_but_not_queues
     source = Indus.expand_requires("require 'thread'\n", Dir.pwd)
-    assert_equal "true\n", source
+    assert_includes source, "class Mutex"
+    assert Indus.compile("require 'thread'\nmutex = Mutex.new\np mutex.try_lock\nmutex.unlock\n")
     error = assert_raises(RuntimeError) do
-      Indus.compile("require 'thread'\nMutex.new\n")
+      Indus.compile("require 'thread'\nQueue.new\n")
     end
     assert_includes error.message, "interleaving is not supported"
   end
