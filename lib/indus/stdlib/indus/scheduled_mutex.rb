@@ -3,6 +3,7 @@
 require "thread"
 
 class IndusScheduledMutex < Mutex
+  attr_reader :scheduler
   def initialize(scheduler)
     super()
     @scheduler = scheduler
@@ -25,6 +26,19 @@ class IndusScheduledMutex < Mutex
       break if @scheduler.wake(@waiters.shift)
     end
     self
+  end
+
+  def __condition_owned? = owned?
+
+  def __condition_release
+    self.unlock
+    1
+  end
+
+  def __condition_reacquire(depth)
+    raise ThreadError, "invalid mutex condition depth" unless depth == 1
+    self.lock
+    nil
   end
 
   def synchronize

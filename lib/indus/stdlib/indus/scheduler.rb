@@ -2,6 +2,7 @@
 require "thread"
 require_relative "scheduled_mutex"
 require_relative "scheduled_monitor"
+require_relative "condition_variable"
 
 class IndusTask
   attr_reader :fiber, :scheduler
@@ -78,6 +79,11 @@ class IndusScheduler
   def monitor
     check_root
     IndusScheduledMonitor.new(self)
+  end
+
+  def condition_variable
+    check_root
+    IndusConditionVariable.new(self)
   end
 
   def current_task

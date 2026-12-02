@@ -87,6 +87,85 @@ class SchedulerTest < Minitest::Test
     refute mutex.locked?
   end
 
+  def test_condition_wait_reacquires_after_signaler_releases_mutex
+    scheduler = IndusScheduler.new
+    mutex = scheduler.mutex
+    condition = scheduler.condition_variable
+    events = []
+    waiter = scheduler.add(Fiber.new do
+      mutex.synchronize do
+        events << :waiting
+        assert_same condition, condition.wait(mutex)
+        assert mutex.owned?
+        events << :awake
+      end
+    end)
+    scheduler.add(Fiber.new do
+      mutex.synchronize do
+        events << :signal
+        assert_same condition, condition.signal
+        Fiber.yield
+        events << :release
+      end
+    end)
+    3.times { scheduler.step }
+    assert_equal :blocked, waiter.state # signaled, but now waiting to reacquire
+    assert_equal [:waiting, :signal], events
+    scheduler.run
+    assert_equal [:waiting, :signal, :release, :awake], events
+    refute mutex.locked?
+  end
+
+  def test_condition_broadcast_and_empty_signals
+    scheduler = IndusScheduler.new
+    mutex = scheduler.mutex
+    condition = scheduler.condition_variable
+    assert_same condition, condition.signal
+    count = 0
+    2.times do
+      scheduler.add(Fiber.new { mutex.synchronize { condition.wait(mutex); count += 1 } })
+    end
+    scheduler.add(Fiber.new { mutex.synchronize { assert_same condition, condition.broadcast } })
+    scheduler.run
+    assert_equal 2, count
+    assert_same condition, condition.broadcast
+  end
+
+  def test_condition_restores_full_monitor_recursion
+    scheduler = IndusScheduler.new
+    monitor = scheduler.monitor
+    condition = scheduler.condition_variable
+    scheduler.add(Fiber.new do
+      monitor.enter
+      monitor.enter
+      condition.wait(monitor)
+      assert monitor.mon_owned?
+      monitor.exit
+      assert monitor.mon_owned?
+      monitor.exit
+      refute monitor.mon_locked?
+    end)
+    scheduler.add(Fiber.new { monitor.synchronize { condition.signal; Fiber.yield } })
+    scheduler.run
+    refute monitor.mon_locked?
+  end
+
+  def test_condition_validation_does_not_unlock_or_enqueue
+    scheduler = IndusScheduler.new
+    mutex = scheduler.mutex
+    condition = scheduler.condition_variable
+    assert_raises(ThreadError) { condition.wait(mutex) }
+    mutex.lock
+    assert_raises(NotImplementedError) { condition.wait(mutex, 0) }
+    assert mutex.owned?
+    assert_raises(ThreadError) { condition.wait(mutex) } # root cannot park
+    assert mutex.owned?
+    assert_raises(ThreadError) { IndusScheduler.new.condition_variable.wait(mutex) }
+    assert mutex.owned?
+    mutex.unlock
+    assert_nil scheduler.run
+  end
+
   def test_failure_preserves_error_and_restores_root
     scheduler = IndusScheduler.new
     root = Fiber.current

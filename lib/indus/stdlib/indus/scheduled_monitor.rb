@@ -1,6 +1,7 @@
 require "monitor"
 
 class IndusScheduledMonitor < Monitor
+  attr_reader :scheduler
   def initialize(scheduler)
     super()
     @scheduler = scheduler
@@ -27,6 +28,24 @@ class IndusScheduledMonitor < Monitor
     nil
   end
   alias mon_exit exit
+
+  def __condition_owned? = mon_owned?
+
+  def __condition_release
+    mon_check_owner
+    depth = 0
+    while mon_owned?
+      self.exit
+      depth += 1
+    end
+    depth
+  end
+
+  def __condition_reacquire(depth)
+    raise ThreadError, "invalid monitor condition depth" if depth <= 0
+    depth.times { self.enter }
+    nil
+  end
 
   def synchronize
     self.enter

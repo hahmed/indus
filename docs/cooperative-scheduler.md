@@ -38,8 +38,20 @@ Constraints:
   wakeups are safe. Plain Mutex/Monitor instances still refuse blocking.
 - A root Fiber can acquire an uncontended scheduled lock but cannot park on a
   contended one. Run tasks or release the owner rather than blocking the root.
-- Condition-variable release/park/reacquire and public Thread integration remain
-  unimplemented. Lock wait queues are not a substitute for those protocols.
+- `scheduler.condition_variable` supplies wait(lock), signal and broadcast.
+  Wait requires ownership of a lock from the same scheduler. It queues before
+  release, parks, and reacquires in ensure before returning the condition object.
+  For recursive Monitors it releases and restores the complete entry depth.
+  Signals wake one parked waiter; broadcasts wake all. A signaled task may still
+  block while reacquiring its lock. As with native condition variables, use a
+  predicate loop: spurious wakes are permitted.
+- Condition-variable timeouts explicitly refuse before changing ownership;
+  timers, asynchronous cancellation and the public Thread::ConditionVariable
+  interface are not implemented.
+- Programs that never add a task can still refuse compilation because the
+  scheduler's empty task containers have no inferred element type. Host Ruby
+  and a compiled scheduler with an established task type support empty queues.
+  Public Thread integration remains unimplemented.
 
 Host tests: `ruby test/host/scheduler_test.rb`.
 Compiled CRuby comparisons: `test/check test/programs/scheduler_*.rb`.
