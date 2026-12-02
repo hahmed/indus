@@ -9,7 +9,7 @@ module Indus
                            range: [Prism::RangeNode], sym: [Prism::SymbolNode], bool: [Prism::TrueNode, Prism::FalseNode], nil: [Prism::NilNode] }.freeze
     ARITH = { :+ => :add, :- => :sub, :* => :mul, :/ => :div, :% => :mod, :& => :and, :| => :or, :^ => :xor, :<< => :shl, :>> => :shr }
 
-    attr_reader :classes, :syms, :funcs
+    attr_reader :classes, :syms, :funcs, :eager_thread_used
     attr_reader :user_family_defs # `class String; def dup ... end` bodies, as __str_dup etc.
     def object_def_names = @object_defs&.map(&:name)
     # a prelude function's trailing optional parameters: their literal default values (Integer / nil),
@@ -1927,6 +1927,9 @@ module Indus
     end
 
     def call(n)
+      if n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Fiber && n.name == :new && !n.block && n.location.start_line > (Lower.prelude_lines || 0)
+        raise "Fiber.new requires a block"
+      end
       if n.receiver.nil? && %i[require require_relative].include?(n.name)
         path = n.arguments&.arguments&.first
         name = path.is_a?(Prism::StringNode) ? path.unescaped.inspect : "(computed path)"
@@ -2982,10 +2985,10 @@ module Indus
       when :__sys_exit then emit(:sys, [:exit, expr(args[0])])
       when :__salloc then emit(:salloc, [expr(args[0])])                    # a fresh string of n bytes, contents undefined
       when :__st then (a = expr(args[0]); v = expr(args[1]); emit(:rawst, [a, v]); v)
-      when :__context_from_closure, :__context_from_closure_value
-        tagged = name == :__context_from_closure_value
+      when :__context_from_closure, :__context_from_closure_value, :__fiber_context_from_closure
+        tagged = name != :__context_from_closure
         raise "__context_from_closure needs closure, parent and stack size" unless args.size == 3
-        closure = expr(args[0])
+        closure = args[0].is_a?(Inst) ? args[0] : expr(args[0])
         klass = closure.args[0] if closure.op == :onew
         unless klass.is_a?(Klass) && klass.closure && klass.methods[:call].params.size == 2
           raise "context closure must be a directly known one-argument closure"
@@ -2996,12 +2999,16 @@ module Indus
         block = entry.entry
         capture = Inst.new(:context_capture_get, [entry.params[1], klass]); capture.ty = klass.name
         block << capture
-        invocation = block << Inst.new(:mcall, [:call, capture, entry.params[0]])
+        invocation = if name == :__fiber_context_from_closure
+          block << Inst.new(:call, [demand(:__fiber_invoke), capture, entry.params[0]])
+        else
+          block << Inst.new(:mcall, [:call, capture, entry.params[0]])
+        end
         invocation = block << Inst.new(:todyn, [invocation]) if tagged
         block << Inst.new(:ret, [invocation])
         @funcs[entry.name] = entry
         address = emit(:adrlbl, [entry])
-        record = emit(:call, [demand(:__context_create), address, expr(args[1]), expr(args[2])])
+        record = emit(:call, [demand(:__context_create), address, args[1].is_a?(Inst) ? args[1] : expr(args[1]), args[2].is_a?(Inst) ? args[2] : expr(args[2])])
         emit(:context_capture, [record, closure])
         emit(:rawst, [emit(:add, [record, const(248)]), const(tagged ? 1 : 0)])
         record
@@ -3306,7 +3313,30 @@ module Indus
         end
       when :new # Thread.new(args) { |params| body }: the thread runs to completion here (one legal
                 # schedule under the GVL: nothing else is required to run). Its value is the body's.
+        if recv.is_a?(Prism::ConstantReadNode) && recv.name == :Fiber
+          raise "Fiber.new arguments are not supported yet" unless args.empty?
+          bp = n.block.parameters
+          if bp
+            raise "Fiber block parameter form is not supported yet" unless bp.is_a?(Prism::BlockParametersNode) && bp.locals.empty?
+            parameters = bp.parameters
+            if parameters && (!parameters.optionals.empty? || parameters.rest || !parameters.posts.empty? || !parameters.keywords.empty? || parameters.keyword_rest || parameters.block)
+              raise "Fiber blocks currently accept zero or one plain parameter"
+            end
+          end
+          raise "Fiber blocks currently accept zero or one plain parameter" unless params.size <= 1 && params.all? { |p| p.is_a?(Symbol) }
+          reject_exits = ->(node) do
+            raise "nonlocal return/break in Fiber blocks is not supported yet" if node.is_a?(Prism::ReturnNode) || node.is_a?(Prism::BreakNode)
+            node.compact_child_nodes.each { reject_exits.call(_1) }
+          end
+          reject_exits.call(n.block)
+          inputs = params.empty? ? [:__fiber_ignored_input] : params
+          closure = closure_value(inputs, free_locals(n.block.body, inputs).select { |nm| @locals.key?(lname(nm)) }, body)
+          parent = expr(Prism.parse("Fiber.current").value.statements.body.first)
+          record = intrinsic(:__fiber_context_from_closure, [closure, emit(:mcall, [:record, parent]), const(262144)])
+          return emit(:call, [demand(:__fiber_wrap), record, parent])
+        end
         if recv.is_a?(Prism::ConstantReadNode) && recv.name == :Thread
+          @eager_thread_used = true
           pfx = :"blk#{@f.blocks.size}:"
           params.each_with_index { |pn, k| @locals[:"#{pfx}#{pn}"] = expr(args[k]) if args[k] }
           @blk_pfx = (@blk_pfx || []) << pfx
@@ -4692,7 +4722,7 @@ module Indus
       [node.receiver.name, node.arguments.arguments.first.unescaped.to_sym, obj]
     end
 
-    PRELUDE_CLASSES = %i[Exception StandardError RuntimeError ArgumentError TypeError NameError NoMethodError ZeroDivisionError IndexError KeyError StopIteration RangeError FloatDomainError DomainError IOError FrozenError NotImplementedError ScriptError NoMemoryError IndusThrow Set Regexp MatchData Struct Comparable Enumerable Encoding].freeze
+    PRELUDE_CLASSES = %i[Exception StandardError RuntimeError ArgumentError TypeError NameError NoMethodError ZeroDivisionError IndexError KeyError StopIteration RangeError FloatDomainError DomainError IOError FrozenError NotImplementedError ScriptError NoMemoryError IndusThrow Fiber FiberError Set Regexp MatchData Struct Comparable Enumerable Encoding].freeze
     def prelude_class?(k) = PRELUDE_CLASSES.include?(k.name) || k.name.to_s.start_with?("__")
 
     def has_const?(name) # Klass::X or a top-level X

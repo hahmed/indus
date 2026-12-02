@@ -178,6 +178,17 @@ module Indus
               i.args[1] = g; changed = true
             end
             if @settled && i.op == :todyn && (vt = of(f, i.args[0])) # irreversible tag choice: the operand may widen before settle
+              if widen_elements_to_dyn(f, i.args[0])
+                changed = true
+                next # settle the new container representation before choosing its tag
+              end
+              if (arr(vt) && vt[1] && vt[1] != :dyn || hsh(vt) && vt[1] && (vt[1] != :dyn || vt[2] != :dyn)) && !big?(vt)
+                copy = Inst.new(:call, [fn(arr(vt) ? :__box_elems_arr : :__box_elems_hash), i.args[0]])
+                copy.ty = arr(vt) ? [:arr, :dyn] : [:hash, :dyn, :dyn]
+                copy.block = i.block; i.block.insts.insert(i.block.insts.index(i), copy)
+                i.args[0] = copy; changed = true
+                next
+              end
               if vt == :dyn then i.op = :nop else i.op = :box; i.args = [i.args[0], vt] end
               i.ty = :dyn; changed = true
             end

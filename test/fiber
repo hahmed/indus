@@ -1,0 +1,47 @@
+#!/usr/bin/env ruby
+# Pending Fiber conformance, kept separate from the supported-program gate.
+# Runs each case under CRuby, then compiles and executes it with a small heap.
+# Exit 0 means all compared cases match, not merely that CRuby accepted them.
+require "open3"
+require "fileutils"
+
+root = File.expand_path("..", __dir__)
+Dir.chdir(root)
+logs = File.join(root, "build/fiber")
+FileUtils.mkdir_p(logs)
+counts = Hash.new(0)
+run = lambda do |label, env, command|
+  out, err, status = Open3.capture3(env, "timeout", "-k", "2", "20", *command)
+  File.write(File.join(logs, "#{label}.stdout"), out)
+  File.write(File.join(logs, "#{label}.stderr"), err)
+  [out, status]
+end
+Dir["test/conformance/fiber/*.rb"].sort.each do |file|
+  name = File.basename(file, ".rb")
+  expected, reference = run.call("#{name}-cruby", {}, ["ruby", "--disable-gems", file])
+  if !reference.success?
+    outcome = :reference_error
+  else
+    _, compiled = run.call("#{name}-check", {}, ["bin/indus", file, "--check"])
+    if compiled.exitstatus == 124 || compiled.signaled?
+      outcome = :compile_timeout_or_signal
+    elsif !compiled.success?
+      outcome = :compile_failure
+    else
+      actual, executed = run.call("#{name}-indus", { "INDUS_HEAP_MB" => "2" }, ["bin/indus", file])
+      outcome = if executed.exitstatus == 124 || executed.signaled?
+        :runtime_timeout_or_signal
+      elsif !executed.success?
+        :runtime_failure
+      elsif actual == expected
+        :pass
+      else
+        :difference
+      end
+    end
+  end
+  counts[outcome] += 1
+  puts "#{name}: #{outcome}"
+end
+puts counts.map { |kind, count| "#{count} #{kind}" }.join(", ")
+exit(counts.keys == [:pass] ? 0 : 1)

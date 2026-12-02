@@ -37,14 +37,14 @@ module Indus
 
   # standalone: nil (run in-process via libc write), :darwin or :linux
   PRELUDE_GC = File.read(File.join(__dir__, "indus/rt/gc.rb"))
-  PRELUDE_CORE = %w[grisu core big format enum libm regex pack context].map { File.read(File.join(__dir__, "indus/rt/#{_1}.rb")) }.join("\n")
+  PRELUDE_CORE = %w[grisu core big format enum libm regex pack context fiber].map { File.read(File.join(__dir__, "indus/rt/#{_1}.rb")) }.join("\n")
 
   # require_relative "x" / require "./x" splice the file in, once, where the call is (a
   # program is one compilation unit). require of a library name: a few are built in (set is
   # a prelude class; json/time... are not), the rest refuse with the name.
   # `thread` exposes the existing Thread subset; it does not enable Mutex,
   # Queue, or other interleaving-dependent operations (those still refuse).
-  BUILTIN_LIBS = %w[set thread].freeze # compiler/prelude implementations
+  BUILTIN_LIBS = %w[set thread fiber].freeze # compiler/prelude implementations
   # `require "x"` resolves like CRuby: the prelude's builtins, then the pure-Ruby standard library
   # (RbConfig's rubylibdir) and $LOAD_PATH entries (INDUS_LOAD_PATH, colon-separated). The library
   # is compiled as user code: the compiler takes it or refuses at a line.
@@ -134,6 +134,9 @@ module Indus
     Types.standalone = standalone
     Types.run(funcs, lower.classes, lower)
     funcs = Passes.prune(funcs)
+    if lower.eager_thread_used && funcs.any? { |f| f.name.to_s == "Fiber.current" }
+      raise "Fibers with Thread.new require real thread-local execution contexts; not supported yet"
+    end
     funcs.each do |f|
       f.all.each { |i| raise RequireError, i.load_refusal if i.load_refusal }
     end
