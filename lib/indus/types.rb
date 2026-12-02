@@ -1071,17 +1071,9 @@ module Indus
         base = f.name.to_s.split("#").last.sub(/@v\d+\z/, "").to_sym
         unused = !read[f] && !read_name[base] && f.name != :main && !f.patchable && !f.primary && !prelude?(f) # a version is reached through its primary's slot
         f.result_unused = unused
-        # Once the types have settled (mcalls bound), a dead result is made to return a
-        # constant, so the value -- and any phi only it kept alive -- stops existing instead of
-        # shaping the types of what it was built from. Irreversible, so not before @settled,
-        # and never in a seam program: code compiled later may read what nobody reads now.
-        next unless unused && @settled && !@seams
-        f.all.each do |i|
-          next unless i.op == :ret && i.args[0].is_a?(Inst) && i.args[0].op != :const
-          c = Inst.new(:const, [0]); c.ty = :nil; c.block = i.block
-          i.block.insts.insert(i.block.insts.index(i), c); i.args = [c]
-        end
-        Passes.trivial_phis(f)
+        # Do not erase returns here: binding later-discovered callers can make
+        # a previously ignored result live. The next round can update this flag,
+        # but cannot reconstruct an erased return operand.
       end
     end
 
@@ -1704,6 +1696,7 @@ module Indus
         i.op = :handle; i.args = [recv]; i.ty = :int; return
       end
       if name == :equal? && args.size == 1 && t && !(classes_of(t) && classes_of(t).any? { @classes[_1].find_method(name) }) # the same object: the same word
+        return unless @settled # a provisional nil return can still become a heap object
         at = of(f, args[0]); return unless at
         if %i[int int? float str sym nil bool].include?(t) && t != at && at != :dyn then i.op = :const; i.args = [0]; i.ty = :bool; return end
         l = Inst.new(:handle, [recv]).tap { _1.ty = :int; _1.block = i.block; i.block.insts.insert(i.block.insts.index(i), _1) }

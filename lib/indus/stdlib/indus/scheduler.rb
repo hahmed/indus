@@ -5,13 +5,20 @@ require_relative "scheduled_monitor"
 require_relative "condition_variable"
 
 class IndusTask
-  attr_reader :fiber, :scheduler
-  attr_accessor :state, :error
+  attr_reader :fiber, :scheduler, :joiners
+  attr_accessor :state, :error, :result
   def initialize(fiber, scheduler)
     @fiber = fiber
     @scheduler = scheduler
     @state = :ready
     @error = nil
+    @result = nil
+    @joiners = []
+  end
+
+  def add_joiner(task)
+    @joiners << task
+    nil
   end
 end
 
@@ -44,7 +51,7 @@ class IndusScheduler
     @active = task
     task.state = :running
     begin
-      task.fiber.resume
+      task.result = task.fiber.resume
       unless task.fiber.alive?
         task.state = :done
       end
@@ -58,6 +65,11 @@ class IndusScheduler
       task.state = :ready
       @ready << task
     end
+    if task.state == :done
+      until task.joiners.empty?
+        wake(task.joiners.shift)
+      end
+    end
     task
   end
 
@@ -69,6 +81,30 @@ class IndusScheduler
     end
     raise ThreadError, "scheduler deadlock: all remaining tasks are blocked" if @blocked != 0
     nil
+  end
+
+  def join(task)
+    raise ThreadError, "task belongs to another scheduler" unless task.scheduler.equal?(self)
+    if @root.equal?(Fiber.current)
+      until task.state == :done
+        progress = step
+        raise ThreadError, "scheduler deadlock while joining task" if progress.nil?
+      end
+    else
+      active = current_task
+      raise ThreadError, "task cannot join itself" if active.equal?(task)
+      until task.state == :done
+        task.add_joiner(active)
+        park
+      end
+    end
+    raise task.error unless task.error.nil?
+    task
+  end
+
+  def value(task)
+    join(task)
+    task.result
   end
 
   def mutex

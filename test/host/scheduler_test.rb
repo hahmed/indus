@@ -166,6 +166,45 @@ class SchedulerTest < Minitest::Test
     assert_nil scheduler.run
   end
 
+  def test_root_join_drives_progress_and_preserves_result
+    scheduler = IndusScheduler.new
+    task = scheduler.add(Fiber.new { Fiber.yield; "result" })
+    assert_same task, scheduler.join(task)
+    assert_equal "result", scheduler.value(task)
+    assert_equal :done, task.state
+  end
+
+  def test_task_join_parks_and_completion_wakes_all_joiners
+    scheduler = IndusScheduler.new
+    target = scheduler.add(Fiber.new { Fiber.yield; 42 })
+    values = []
+    waiters = 12.times.map do
+      scheduler.add(Fiber.new { values << scheduler.value(target) })
+    end
+    13.times { scheduler.step }
+    assert waiters.all? { |task| task.state == :blocked }
+    scheduler.run
+    assert_equal [42] * 12, values
+    assert waiters.all? { |task| task.state == :done }
+  end
+
+  def test_join_errors_and_deadlock_preserve_task_state
+    scheduler = IndusScheduler.new
+    failed = scheduler.add(Fiber.new { raise ArgumentError, "failure" })
+    assert_raises(ArgumentError) { scheduler.join(failed) }
+    assert_raises(ArgumentError) { scheduler.value(failed) }
+    blocked = scheduler.add(Fiber.new { scheduler.park })
+    assert_raises(ThreadError) { scheduler.join(blocked) }
+    assert_equal :blocked, blocked.state
+    scheduler.wake(blocked)
+    scheduler.join(blocked)
+    assert_nil scheduler.value(blocked)
+    assert_raises(ThreadError) { IndusScheduler.new.join(blocked) }
+    self_joiner = nil
+    self_joiner = scheduler.add(Fiber.new { scheduler.join(self_joiner) })
+    assert_raises(ThreadError) { scheduler.join(self_joiner) }
+  end
+
   def test_failure_preserves_error_and_restores_root
     scheduler = IndusScheduler.new
     root = Fiber.current

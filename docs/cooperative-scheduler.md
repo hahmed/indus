@@ -9,6 +9,13 @@ uses ordinary Fiber.yield returns to the queue. A task calling `park` instead
 becomes blocked and is not runnable until `wake(task)` succeeds. Duplicate wakeups
 return false and do not duplicate queue entries. Foreign-scheduler wakeups refuse.
 
+`join(task)` returns the completed task and propagates its exception. In the
+root it drives scheduler steps until that target completes; from an active task
+it parks on the target's completion queue. Completion wakes all joiners.
+`value(task)` returns the final Fiber result, not an intermediate yielded value.
+Self-join, foreign-scheduler join and no-progress deadlock are rejected. These
+are internal primitives; public Thread.new/join/value integration is still pending.
+
 Task transitions:
 
 - ready -> running on step

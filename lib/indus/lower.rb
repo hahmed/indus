@@ -4558,7 +4558,7 @@ module Indus
     def closure_block?(n)
       return false unless n.is_a?(Prism::CallNode) && n.block.is_a?(Prism::BlockNode)
       return true if n.receiver.nil? && %i[lambda proc].include?(n.name)
-      return true if n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Proc
+      return true if n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && %i[Proc Fiber].include?(n.receiver.name)
       return true if n.receiver.nil? && (f = @funcs[n.name]) && (d = @defs_by_func[f]) && d.parameters&.block
       # a method with &blk on self, or on an object whose class the pre-typing knows
       k = n.receiver.nil? ? @klass : ((kd = kind_of(n.receiver)).is_a?(Symbol) ? @classes[kd] : nil)
