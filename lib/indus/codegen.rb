@@ -589,6 +589,10 @@ module Indus
             raw_syscall(name, a); @asm.mov(d, 0)
           end
         when :eputs_str then @asm.mov(0, reg(i.args[0], 0)); @asm.bl(:rt_eputs_str)
+        when :context_switch
+          i.args.each_with_index { |v, k| @asm.mov(k, reg(v, k)) }
+          @asm.bl(:__runtime_context_switch)
+          @asm.mov(d, 0)
         when :clock # clock_gettime(CLOCK_MONOTONIC, &ts): libc in-process, the syscall standalone; seconds + nanos * 1e-9
           addr = @asm.libm&.[](:clock_gettime)
           raise "Process.clock_gettime: no clock_gettime syscall on darwin standalone" if !addr && @asm.os != :linux

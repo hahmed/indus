@@ -7,6 +7,38 @@ module Indus
     FLOAT_OFFSET = SP_OFFSET + 8
     BYTES = (FLOAT_OFFSET + FLOAT_REGISTERS.size * 8 + 15) & ~15
 
+    REGISTRY_OFFSET = BYTES
+    HANDLER_OFFSET = BYTES + 16
+    FRAME_OFFSET = BYTES + 32
+    RECORD_BYTES = BYTES + 48
+
+    # Internal runtime entry: records must be nonmoving and registered separately.
+    # Its synthetic child frame lets the collector map the suspended caller.
+    def self.emit_runtime_switch(asm)
+      asm.label(:__runtime_context_switch)
+      asm.str_off(29, 0, FRAME_OFFSET)
+      asm.str_off(30, 0, FRAME_OFFSET + 8)
+      asm.addi(9, 0, FRAME_OFFSET)
+      asm.str_off(9, 0, REGISTRY_OFFSET + 8)
+      asm.ldr_off(9, Asm::GBASE, asm.global(:__try_top))
+      asm.str_off(9, 0, HANDLER_OFFSET)
+      asm.str_off(Asm::HEAP, Asm::GBASE, asm.global(:__context_heap))
+      asm.sub_sp(16)
+      asm.str(30, 0)
+      asm.str(0, 8)
+      asm.bl(:__context_switch)
+      asm.ldr(9, 8)
+      asm.mov_imm(10, 0)
+      asm.str_off(10, 9, REGISTRY_OFFSET + 8)
+      asm.ldr_off(10, 9, HANDLER_OFFSET)
+      asm.str_off(10, Asm::GBASE, asm.global(:__try_top))
+      asm.ldr_off(Asm::HEAP, Asm::GBASE, asm.global(:__context_heap))
+      asm.ldr(30, 0)
+      asm.add_sp(16)
+      asm.ret
+      emit_switch(asm)
+    end
+
     def self.integer_offset(register) = (register - 19) * 8
 
     # x0 = outgoing context, x1 = incoming context, x2 = transfer word.

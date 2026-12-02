@@ -1,8 +1,29 @@
 require "minitest/autorun"
+require "open3"
 require_relative "../../lib/indus"
 require_relative "../../lib/indus/context"
 
 class ContextTest < Minitest::Test
+  def test_compiled_switch_spills_live_roots_and_resumes_its_context
+    source = <<~RUBY
+      record = __mmap(4096)
+      __gc_stack_add(record + 176, 0)
+      saved = "held-" + 42.to_s
+      puts __context_switch(record, record, 43)
+      GC.start
+      puts saved
+      puts __ld(record + 184)
+      __gc_stack_remove(record + 176)
+      __munmap(record, 4096)
+    RUBY
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, "-e", source)
+    assert status.success?, err
+    assert_equal "43\nheld-42\n0\n", out
+    assert_match(/after [1-9][0-9]* collections/, err)
+  end
+
   def test_switches_twice_on_a_guarded_native_stack
     context = Indus::Context
     root = Fiddle::Pointer.malloc(context::BYTES, Fiddle::RUBY_FREE)

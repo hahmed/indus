@@ -2981,6 +2981,9 @@ module Indus
       when :__sys_exit then emit(:sys, [:exit, expr(args[0])])
       when :__salloc then emit(:salloc, [expr(args[0])])                    # a fresh string of n bytes, contents undefined
       when :__st then (a = expr(args[0]); v = expr(args[1]); emit(:rawst, [a, v]); v)
+      when :__context_switch
+        raise "__context_switch needs outgoing, incoming and transfer words" unless args.size == 3
+        emit(:context_switch, args.map { expr(_1) })
       when :__gbase then emit(:gbase, [])
       when :__adr_tables then emit(:adrlbl, [:__gc_tables])
       when :__adr_text then emit(:adrlbl, [:__text_base])

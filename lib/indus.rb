@@ -24,7 +24,7 @@
 gem "prism", "= 1.8.2" rescue nil
 require "prism"
 require "fiddle"
-%w[ir regex pretype lower types ranges passes peephole escape gc magic rt/blob asm regalloc codegen metal macho elf].each { require_relative "indus/#{_1}" }
+%w[ir regex pretype lower types ranges passes peephole escape gc magic rt/blob asm context regalloc codegen metal macho elf].each { require_relative "indus/#{_1}" }
 
 module Indus
   # everything a compiled program knows about itself: enough for the
@@ -152,6 +152,7 @@ module Indus
     asm.os = standalone
     asm.emit_start_linux if standalone == :linux
     funcs.each { Codegen.new(asm, lower.classes, funcs).func(_1) }
+    Context.emit_runtime_switch(asm) if funcs.any? { |f| f.all.any? { |i| i.op == :context_switch } }
     asm.emit_runtime_blob
     asm.emit_overflow_trap
     asm.emit_gc_tables if GC.enabled?
