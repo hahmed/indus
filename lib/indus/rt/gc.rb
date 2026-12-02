@@ -68,6 +68,58 @@ def __gc_run(fp)
     k = k + 1
   end
 
+  __gc_frames(fp, from, from_end, free, wtop, bitmap, tables, text)
+  free = __ld(g + 72)
+  wtop = __ld(g + 80)
+
+  # ---- drain the worklist: scan copied objects' pointer fields
+  while wtop > work
+    wtop = wtop - 16
+    obj = __ld(wtop)
+    tid = __ld(wtop + 8)
+    __st(g + 72, free)
+    __st(g + 80, wtop)
+    __gc_scan(obj, tid, from, from_end, bitmap, types)
+    free = __ld(g + 72)
+    wtop = __ld(g + 80)
+  end
+
+  # ---- swap spaces; the caller continues bumping in to-space
+  to_end = __ld(g + 40)
+  __st(g + 16, to)
+  __st(g + 24, to_end)
+  live = free - to
+  cap = to_end - to
+  if live * 2 > cap
+    # more than half full after collecting: the next to-space is twice the size.
+    # Hard cap (1 GB per semispace): past it, fail noisily rather than eat the machine.
+    __trap if cap >= 1073741824
+    # (the old from-space is abandoned; the bitmap must cover the new from-space
+    # at the collection after next, so size it for the bigger space now)
+    ncap = cap * 4 # a live set this big is growing: four times fewer collections of it
+    nto = __mmap(ncap)
+    __st(g + 32, nto)
+    __st(g + 40, nto + ncap)
+    __munmap(from, from_end - from) # the old from-space: back to the OS
+    __munmap(bitmap, (from_end - from) / 128 + 4096)
+    __st(g + 48, __mmap(ncap / 128 + 4096))
+  else
+    __st(g + 32, from)
+    __st(g + 40, from_end)
+  end
+  __st(g + 8, to_end - 1048576)
+  __st(g + 64, __ld(g + 64) + 1)
+  free
+end
+
+# Scan a saved frame chain using the same typed maps as the active stack.
+# free/wtop are returned through the collector's existing scratch slots.
+def __gc_frames(fp, from, from_end, free, wtop, bitmap, tables, text)
+  g = __gbase
+  ntw = __ld32(tables)
+  types = tables + 4
+  frames = types + ntw * 4
+  nframes = __ld32(frames)
   # ---- roots: frames. The return address saved in frame F points into the
   # function that owns F's parent; scan the parent's slots with that function's map.
   child = fp
@@ -138,44 +190,9 @@ def __gc_run(fp)
     end
   end
 
-  # ---- drain the worklist: scan copied objects' pointer fields
-  while wtop > work
-    wtop = wtop - 16
-    obj = __ld(wtop)
-    tid = __ld(wtop + 8)
-    __st(g + 72, free)
-    __st(g + 80, wtop)
-    __gc_scan(obj, tid, from, from_end, bitmap, types)
-    free = __ld(g + 72)
-    wtop = __ld(g + 80)
-  end
-
-  # ---- swap spaces; the caller continues bumping in to-space
-  to_end = __ld(g + 40)
-  __st(g + 16, to)
-  __st(g + 24, to_end)
-  live = free - to
-  cap = to_end - to
-  if live * 2 > cap
-    # more than half full after collecting: the next to-space is twice the size.
-    # Hard cap (1 GB per semispace): past it, fail noisily rather than eat the machine.
-    __trap if cap >= 1073741824
-    # (the old from-space is abandoned; the bitmap must cover the new from-space
-    # at the collection after next, so size it for the bigger space now)
-    ncap = cap * 4 # a live set this big is growing: four times fewer collections of it
-    nto = __mmap(ncap)
-    __st(g + 32, nto)
-    __st(g + 40, nto + ncap)
-    __munmap(from, from_end - from) # the old from-space: back to the OS
-    __munmap(bitmap, (from_end - from) / 128 + 4096)
-    __st(g + 48, __mmap(ncap / 128 + 4096))
-  else
-    __st(g + 32, from)
-    __st(g + 40, from_end)
-  end
-  __st(g + 8, to_end - 1048576)
-  __st(g + 64, __ld(g + 64) + 1)
-  free
+  __st(g + 72, free)
+  __st(g + 80, wtop)
+  0
 end
 
 # size in bytes of the object at p (handle), by descriptor kind
