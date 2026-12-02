@@ -1796,7 +1796,8 @@ module Indus
       if t == :dyn && args.empty? && name == :to_f then i.op = :call; i.args = [fn(:__dyn_to_f), recv]; i.ty = :float; return end
       if name == :class && args.empty? && classes_of(t) && classes_of(t).none? { @classes[_1].find_method(:class) } # the class's name, as a String (no class objects at run time)
         return unless @settled # the set may still widen (an exception value joins every raise in the program)
-        if classes_of(t).size == 1 then i.op = :sconst; i.args = [classes_of(t)[0].to_s]; i.ty = :str; return end # one class: no header to read
+        if classes_of(t).size == 1 && !@classes[classes_of(t)[0]].tagged && related(@classes[classes_of(t)[0]]).size == 1 then i.op = :sconst; i.args = [classes_of(t)[0].to_s]; i.ty = :str; return end # inherited receivers may widen when a later-discovered raise is typed
+        classes_of(t).each { |cn| related(@classes[cn]).each { _1.tagged = true } }
         cid = Inst.new(:class_id, [recv]); cid.ty = :int; cid.block = i.block; i.block.insts.insert(i.block.insts.index(i), cid)
         i.op = :call; i.args = [fn(:__class_name), cid]; i.ty = :str; return
       end

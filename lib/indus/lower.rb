@@ -2282,13 +2282,12 @@ module Indus
       elsif n.name == :puts && n.receiver.is_a?(Prism::GlobalVariableReadNode) && n.receiver.name == :$stderr && args.size == 1
         emit(:eputs_v, [expr(args[0])])  # $stderr.puts x
       elsif n.name == :puts && (n.receiver.nil? || n.receiver.is_a?(Prism::GlobalVariableReadNode) && n.receiver.name == :$stdout || n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :STDOUT)
-        return emit(:puts_s, [""]) if args.empty?
-        r = nil
+        emit(:puts_s, [""]) if args.empty?
         args.each do |a| # puts a, b: one line each
-          r = if a.is_a?(Prism::StringNode) then emit(:puts_s, [a.unescaped])
-              else emit(:puts_v, [expr(a)]) end # Types picks puts_i / puts_str
+          if a.is_a?(Prism::StringNode) then emit(:puts_s, [a.unescaped])
+          else emit(:puts_v, [expr(a)]) end # Types picks puts_i / puts_str
         end
-        r
+        result = const(0); result.ty = :nil; result
       elsif n.name == :p && n.receiver.nil? && args.size > 1 # p a, b: every argument evaluated, then one line each
         vals = args.map do |a| # inspect only after every argument's effects; constant names have no effects
           if (a.is_a?(Prism::ConstantReadNode) || a.is_a?(Prism::ArrayNode) && a.elements.all? { _1.is_a?(Prism::NilNode) }) && inline_inspect?(a) then [:str, inspect_str(a)]
