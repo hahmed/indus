@@ -35,7 +35,7 @@ module Indus
     # to a function that cannot needs no safepoint. Patchable methods may be
     # replaced by anything at run time, so they always count.
     def self.mark_allocators(funcs)
-      funcs.each { |f| f.allocates = f.patchable || f.all.any? { |i| DIRECT_ALLOC.include?(i.op) || i.op == :context_switch } }
+      funcs.each { |f| f.allocates = f.patchable || f.all.any? { |i| DIRECT_ALLOC.include?(i.op) || %i[context_switch context_switch_value].include?(i.op) } }
       loop do
         changed = false
         funcs.each do |f|
@@ -55,7 +55,7 @@ module Indus
     end
 
     def self.needs_safepoint?(i)
-      return true if DIRECT_ALLOC.include?(i.op) || i.op == :try_push || i.op == :gc_now || i.op == :context_switch # live pointers must have homes for the handler to reload
+      return true if DIRECT_ALLOC.include?(i.op) || i.op == :try_push || i.op == :gc_now || %i[context_switch context_switch_value].include?(i.op) # live pointers must have homes for the handler to reload
       case i.op
       when :call then i.args[0].allocates
       when :pcall, :sendsw then i.args[0].any? { |(_, kind, payload)| kind == :call && payload.allocates }

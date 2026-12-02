@@ -28,21 +28,43 @@ def __context_create(entry, parent, usable)
   record
 end
 
-def __context_resume(own, target, word)
+def __context_validate_resume(own, target, mode)
+  raise RuntimeError, "context transfer mode mismatch" if __ld(target + 248) != mode
   raise RuntimeError, "cannot resume current context" if own == target
   raise RuntimeError, "context belongs to another resumer" if __ld(target + 240) != own
   state = __ld(target + 200)
   raise RuntimeError, "cannot resume completed context" if state == 1
   raise RuntimeError, "cannot resume running context" if state == 2
+  0
+end
+
+def __context_resume(own, target, word)
+  __context_validate_resume(own, target, 0)
   __context_switch(own, target, word)
 end
 
-def __context_yield(own, word)
+def __context_resume_value(own, target, value)
+  __context_validate_resume(own, target, 1)
+  __context_switch_value(own, target, value)
+end
+
+def __context_validate_yield(own, mode)
+  raise RuntimeError, "context transfer mode mismatch" if __ld(own + 248) != mode
   parent = __ld(own + 240)
   raise RuntimeError, "cannot yield without a resumer" if parent == 0
   raise RuntimeError, "only a running context can yield" if __ld(own + 200) != 2
   raise RuntimeError, "resumer is not suspended" if __ld(parent + 200) != 3
+  parent
+end
+
+def __context_yield(own, word)
+  parent = __context_validate_yield(own, 0)
   __context_switch(own, parent, word)
+end
+
+def __context_yield_value(own, value)
+  parent = __context_validate_yield(own, 1)
+  __context_switch_value(own, parent, value)
 end
 
 def __context_release(record)

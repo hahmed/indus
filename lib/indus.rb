@@ -152,7 +152,7 @@ module Indus
     asm.os = standalone
     asm.emit_start_linux if standalone == :linux
     funcs.each { Codegen.new(asm, lower.classes, funcs).func(_1) }
-    Context.emit_runtime_switch(asm) if funcs.any? { |f| f.all.any? { |i| i.op == :context_switch || (i.op == :adrlbl && i.args[0] == :__context_bootstrap) } }
+    Context.emit_runtime_switch(asm) if funcs.any? { |f| f.all.any? { |i| %i[context_switch context_switch_value].include?(i.op) || (i.op == :adrlbl && i.args[0] == :__context_bootstrap) } }
     asm.emit_runtime_blob
     asm.emit_overflow_trap
     asm.emit_gc_tables if GC.enabled?

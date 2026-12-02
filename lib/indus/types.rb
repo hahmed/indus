@@ -2282,6 +2282,7 @@ module Indus
       when :fld_set_i then of(f, a[2])
       when :sascii then :bool
       when :sclen then :int
+      when :context_switch_value then :dyn
       when :shl, :shr, :to_i, :alen, :ipow, :rawld, :rawld32, :gbase, :adrlbl, :rawst, :rawmmap, :rawmunmap, :context_switch, :context_capture, :trap, :fbits, :lsr, :clz, :umulh, :wmul, :wadd, :wsub, :handle then :int
       when :cmp, :ucmp, :isa, :isa_dyn then :bool
       when :box then :dyn

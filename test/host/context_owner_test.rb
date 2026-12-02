@@ -26,6 +26,7 @@ class ContextOwnerMemory
   def __gc_stack_add(record, fp) = @registered << record
   def __gc_stack_remove(record) = @registered.delete(record)
   def __context_switch(own, target, word) = word
+  def __context_switch_value(own, target, value) = value
 end
 
 class ContextOwnerTest < Minitest::Test
@@ -59,6 +60,14 @@ class ContextOwnerTest < Minitest::Test
     assert_equal 42, @owner.__context_yield(record, 42)
     @owner.memory[record + 240] = 0
     assert_raises(RuntimeError) { @owner.__context_yield(record, 42) }
+  end
+
+  def test_transfer_modes_cannot_be_mixed
+    record = @owner.__context_create(123, 456, 4096)
+    assert_raises(RuntimeError) { @owner.__context_resume_value(456, record, "value") }
+    @owner.memory[record + 248] = 1
+    assert_raises(RuntimeError) { @owner.__context_resume(456, record, 42) }
+    assert_equal "value", @owner.__context_resume_value(456, record, "value")
   end
 
   def test_live_contexts_cannot_be_released_or_resumed_while_running

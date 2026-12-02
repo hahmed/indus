@@ -2982,7 +2982,8 @@ module Indus
       when :__sys_exit then emit(:sys, [:exit, expr(args[0])])
       when :__salloc then emit(:salloc, [expr(args[0])])                    # a fresh string of n bytes, contents undefined
       when :__st then (a = expr(args[0]); v = expr(args[1]); emit(:rawst, [a, v]); v)
-      when :__context_from_closure
+      when :__context_from_closure, :__context_from_closure_value
+        tagged = name == :__context_from_closure_value
         raise "__context_from_closure needs closure, parent and stack size" unless args.size == 3
         closure = expr(args[0])
         klass = closure.args[0] if closure.op == :onew
@@ -2990,16 +2991,19 @@ module Indus
           raise "context closure must be a directly known one-argument closure"
         end
         entry = Func.new(:"__context_entry_#{klass.name}_#{@funcs.size}", 3)
-        entry.ptypes = [:int, :int, :int]
+        entry.context_value_entry = tagged
+        entry.ptypes = [tagged ? :dyn : :int, :int, :int]
         block = entry.entry
         capture = Inst.new(:context_capture_get, [entry.params[1], klass]); capture.ty = klass.name
         block << capture
         invocation = block << Inst.new(:mcall, [:call, capture, entry.params[0]])
+        invocation = block << Inst.new(:todyn, [invocation]) if tagged
         block << Inst.new(:ret, [invocation])
         @funcs[entry.name] = entry
         address = emit(:adrlbl, [entry])
         record = emit(:call, [demand(:__context_create), address, expr(args[1]), expr(args[2])])
         emit(:context_capture, [record, closure])
+        emit(:rawst, [emit(:add, [record, const(248)]), const(tagged ? 1 : 0)])
         record
       when :__context_capture
         raise "__context_capture needs a record and captured object" unless args.size == 2
@@ -3011,6 +3015,9 @@ module Indus
         raise "context entries take three raw words" unless entry.params.size == 3
         entry.ptypes = [:int, :int, :int]
         emit(:adrlbl, [entry])
+      when :__context_switch_value
+        raise "__context_switch_value needs three arguments" unless args.size == 3
+        emit(:context_switch_value, [expr(args[0]), expr(args[1]), emit(:todyn, [expr(args[2])])])
       when :__context_switch
         raise "__context_switch needs outgoing, incoming and transfer words" unless args.size == 3
         emit(:context_switch, args.map { expr(_1) })

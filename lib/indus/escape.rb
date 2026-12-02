@@ -80,6 +80,7 @@ module Indus
       f.all.each do |i|
         case i.op
         when :fld_set, :fld_set_i then mark.(i.args[2])
+        when :context_switch_value then mark.(i.args[2])
         when :cell_new then mark.(i.args[0])
         when :cell_set then mark.(i.args[1])
         when :box, :mkbuf, :raise then mark.(i.args[0]) # a tagged value / a cell's content / an exception is tracked no further
@@ -186,6 +187,7 @@ module Indus
           a, k, v = i.args
           into.(a) if heap?(ty(f, v)) || (i.op == :hset && heap?(ty(f, k)))
         when :gset, :context_capture then so = true if heap?(ty(f, i.args[1]))
+        when :context_switch_value then so = true if heap?(ty(f, i.args[2]))
         when :call
           callee, *args = i.args
           so ||= callee.stores_other.nil? || callee.stores_other
@@ -319,6 +321,7 @@ module Indus
             return nil if i.op == :hset && heap?(ty(f, k)) && !own[o]
             if %i[aset hset].include?(i.op) && !own[o] && !fresh[o] then grown << i end # may have reallocated the container
           when :gset, :context_capture then return nil if heap?(ty(f, i.args[1]))
+          when :context_switch_value then return nil if heap?(ty(f, i.args[2]))
           when :ret then return nil if heap?(ty(f, i.args[0]))
           when :call
             callee, *args = i.args

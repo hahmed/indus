@@ -341,7 +341,8 @@ module Indus
         when :adrlbl
           target = i.args[0]
           if target.is_a?(Func)
-            unless target.ptypes == [:int, :int, :int] && target.rtype == :int
+            word_type = target.context_value_entry ? :dyn : :int
+            unless target.ptypes == [word_type, :int, :int] && target.rtype == word_type
               raise "context entries need three raw-word parameters and a raw-word result"
             end
             target = target.name
@@ -616,7 +617,7 @@ module Indus
           @asm.mov_imm(16, GC.enabled? ? @asm.gc_table.tid(value.ty) : -1)
           @asm.str_off(16, 9, 264)
           @asm.mov_imm(d, 0)
-        when :context_switch
+        when :context_switch, :context_switch_value
           i.args.each_with_index { |v, k| @asm.mov(k, reg(v, k)) }
           @asm.bl(:__runtime_context_switch)
           @asm.mov(d, 0)

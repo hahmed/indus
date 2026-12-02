@@ -59,6 +59,26 @@ class ContextTest < Minitest::Test
     assert_includes error.message, "raw-word result"
   end
 
+  def test_tagged_resume_yield_and_result_survive_collection
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    program = File.expand_path("../fixtures/context/tagged_values.rb", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, program)
+    assert status.success?, err
+    assert_equal "123-input\n[\"yielded\", 7]\n99\nresult-99\n", out
+    assert_includes err, "after 3 collections"
+  end
+
+  def test_tagged_scalar_and_hash_results
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    program = File.expand_path("../fixtures/context/tagged_matrix.rb", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, program)
+    assert status.success?, err
+    assert_equal "nil\ntrue\nfalse\n1.25\n{\"x\" => 7}\n", out
+    assert_includes err, "after 5 collections"
+  end
+
   def test_raw_context_entry_refuses_pointer_result
     error = assert_raises(RuntimeError) do
       Indus.compile('def entry(a, b, c); "not a raw word"; end; __context_entry(:entry)')
