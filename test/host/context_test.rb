@@ -34,6 +34,31 @@ class ContextTest < Minitest::Test
     assert_includes err, "after 1 collections"
   end
 
+  def test_context_invokes_existing_closure_after_creator_returns_and_collection
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    program = File.expand_path("../fixtures/context/invoke_closure.rb", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, program)
+    assert status.success?, err
+    assert_equal "123-captured\n42\n", out
+    assert_includes err, "after 2 collections"
+  end
+
+  def test_context_closure_shares_mutable_capture_with_parent
+    compiler = File.expand_path("../../bin/indus", __dir__)
+    program = File.expand_path("../fixtures/context/shared_closure.rb", __dir__)
+    out, err, status = Open3.capture3({ "INDUS_HEAP_MB" => "2", "HEAP" => "1" },
+      "timeout", "-k", "2", "20", compiler, program)
+    assert status.success?, err
+    assert_equal "42\n42\n", out
+  end
+
+  def test_context_closure_refuses_non_raw_result
+    source = 'root = __mmap(4096); callback = ->(v) { "a string" }; __context_from_closure(callback, root, 65536)'
+    error = assert_raises(RuntimeError) { Indus.compile(source) }
+    assert_includes error.message, "raw-word result"
+  end
+
   def test_raw_context_entry_refuses_pointer_result
     error = assert_raises(RuntimeError) do
       Indus.compile('def entry(a, b, c); "not a raw word"; end; __context_entry(:entry)')

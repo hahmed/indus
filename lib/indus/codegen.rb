@@ -597,6 +597,17 @@ module Indus
             raw_syscall(name, a); @asm.mov(d, 0)
           end
         when :eputs_str then @asm.mov(0, reg(i.args[0], 0)); @asm.bl(:rt_eputs_str)
+        when :context_capture_get
+          record, klass = i.args
+          @asm.mov(9, reg(record, 9))
+          @asm.ldr_off(16, 9, 264)
+          @asm.mov_imm(8, GC.enabled? ? @asm.gc_table.tid(klass.name) : -1)
+          @asm.cmp(16, 8)
+          valid = @asm.uniq
+          @asm.bcond(:eq, valid)
+          @asm.emit(0xD4200000) # corrupted internal context: never reinterpret another type
+          @asm.label(valid)
+          @asm.ldr_off(d, 9, 256)
         when :context_capture
           record, value = i.args
           raise "context capture must be a typed heap object" unless GC.pointer?(value.ty)
