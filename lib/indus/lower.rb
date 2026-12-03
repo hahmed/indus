@@ -1,4 +1,5 @@
 # Prism AST -> SSA. Locals are a name->value map per program point.
+require_relative "bootstrap_classes"
 module Indus
   # Locals are a name->value map per program point. `while` makes a phi per
   # live local at the header; `if` makes a phi per local that differs at the
@@ -172,6 +173,8 @@ module Indus
     end
 
     def run
+      families = BootstrapClasses.new
+      @ast = families.run(@ast)
       body = bootstrap_constants(@ast.statements.body)
       if @bootstrap_constants
         generated = @bootstrap_constant_names.values.flat_map { |names| names.select { |_, kind| kind == :generated }.keys }
@@ -475,6 +478,7 @@ module Indus
       @top_consts = body.grep(Prism::ConstantWriteNode).map(&:name) # the program's top-level constants
       @class_const_owners = Hash.new { |h, k| h[k] = [] } # const name -> classes (and modules) that define it
       @mod_const_owners.each { |x, owners| @class_const_owners[x].concat(owners) }
+      families.classes.each { |name, owner| @class_const_owners[name.split("::").last.to_sym] << owner.to_sym }
       cdefs.each { |c| (c.body&.body || []).grep(Prism::ConstantWriteNode).each { |w| @class_const_owners[w.name] << c.constant_path.name } }
       (@singleton_consts || []).each { |(cn, w)| @class_const_owners[w.name] << cn } # `class << self; X = v`: X is the class's for lookup purposes
       class_consts = cdefs.flat_map { |c| (c.body&.body || []).grep(Prism::ConstantWriteNode).map { |w| w.copy(name: :"#{c.constant_path.name}::#{w.name}") } + (c.body&.body || []).grep(Prism::ClassVariableWriteNode) } + (@singleton_consts || []).map { |(cn, w)| w.copy(name: :"#{cn}::#{w.name}") } # @@x = v in a class body: run first, like a constant
