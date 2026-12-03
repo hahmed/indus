@@ -90,6 +90,61 @@ module Indus
       changes.empty? ? node : node.copy(**changes)
     end
 
+    # Standalone class-body constant registration shares the existing constant
+    # declaration path. No runtime const_set or class-valued registration here.
+    def bootstrap_constants(statements, namespace = nil, ct = {})
+      statements.flat_map do |statement|
+        names = ((@bootstrap_constant_names ||= {})[namespace] ||= {})
+        if namespace && statement.is_a?(Prism::ConstantWriteNode)
+          raise "bootstrap const_set cannot redefine constants" if names[statement.name] == :generated
+          names[statement.name] = :existing
+        end
+        if statement.is_a?(Prism::ClassNode) || statement.is_a?(Prism::ModuleNode)
+          owner = [namespace, statement.constant_path.slice].compact.join("::")
+          owners = ((@bootstrap_namespace_owners ||= {})[statement.constant_path.name] ||= [])
+          owners << owner unless owners.include?(owner)
+          body = statement.body
+          next [body ? statement.copy(body: body.copy(body: bootstrap_constants(body.body, owner))) : statement]
+        end
+        next [statement] unless namespace && statement.is_a?(Prism::CallNode)
+        if statement.name == :each && statement.receiver.is_a?(Prism::ArrayNode) && statement.block.is_a?(Prism::BlockNode)
+          block = statement.block
+          contents = block.body&.body || []
+          setters = contents.all? { |s| s.is_a?(Prism::CallNode) && s.name == :const_set && (s.receiver.nil? || s.receiver.is_a?(Prism::SelfNode)) }
+          if !contents.empty? && setters
+            parameters = block.parameters
+            ps = parameters&.parameters
+            unless parameters.is_a?(Prism::BlockParametersNode) && parameters.locals.empty? && ps &&
+                ps.requireds.size == 1 && ps.optionals.empty? && !ps.rest && ps.posts.empty? &&
+                ps.keywords.empty? && !ps.keyword_rest && !ps.block && !statement.arguments
+              raise "bootstrap const_set each needs one plain block parameter"
+            end
+            next statement.receiver.elements.flat_map do |element|
+              bootstrap_constants(contents, namespace, ct.merge(ps.requireds.first.name => ct_value(element, ct)))
+            end
+          end
+        end
+        next [statement] unless statement.name == :const_set && (statement.receiver.nil? || statement.receiver.is_a?(Prism::SelfNode))
+        args = statement.arguments&.arguments || []
+        raise "bootstrap const_set needs two literal arguments and no block" unless args.size == 2 && !statement.block
+        name = ct_value(args[0], ct)
+        unless (name.is_a?(String) || name.is_a?(Symbol)) && /\A[A-Z][A-Za-z0-9_]*\z/.match?(name.to_s)
+          raise "bootstrap const_set needs an ASCII constant name"
+        end
+        value = ct_value(args[1], ct)
+        unless value.nil? || value == true || value == false || value.is_a?(Integer) || value.is_a?(String) || value.is_a?(Symbol)
+          raise "bootstrap const_set supports only literal scalar values"
+        end
+        raise "bootstrap const_set cannot redefine constants" if names.key?(name.to_sym)
+        names[name.to_sym] = :generated
+        @bootstrap_constants = true
+        literal = Prism.parse(value.inspect).value.statements.body.first
+        src = statement.send(:source)
+        loc = statement.location
+        [Prism::ConstantWriteNode.new(src, 0, loc, 0, name.to_sym, args[0].location, literal, loc)]
+      end
+    end
+
     def self.normalize(node)
       return node.map { normalize(_1) } if node.is_a?(Array)
       return node unless node.is_a?(Prism::Node)
@@ -117,7 +172,29 @@ module Indus
     end
 
     def run
-      body = @ast.statements.body
+      body = bootstrap_constants(@ast.statements.body)
+      if @bootstrap_constants
+        generated = @bootstrap_constant_names.values.flat_map { |names| names.select { |_, kind| kind == :generated }.keys }
+        reserved = @bootstrap_namespace_owners.keys + %i[Object BasicObject Class Module String Integer Float Array Hash Symbol TrueClass FalseClass NilClass Proc Range]
+        raise "bootstrap const_set cannot shadow class or module names" unless (generated & reserved).empty?
+        if @bootstrap_namespace_owners.values.any? { _1.size > 1 }
+          raise "bootstrap const_set cannot use colliding namespace leaf names"
+        end
+        unsafe = lambda do |node|
+          node.is_a?(Prism::DefNode) && %i[const_set const_added].include?(node.name) ||
+            node.is_a?(Prism::ClassNode) && node.constant_path.name == :Array ||
+            node.is_a?(Prism::CallNode) && (node.name == :freeze ||
+              node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver.name == :Array && node.name != :new ||
+              %i[define_method define_singleton_method].include?(node.name) &&
+                (!node.arguments&.arguments&.first.is_a?(Prism::SymbolNode) ||
+                 %w[const_set const_added].include?(node.arguments.arguments.first.unescaped))) ||
+            node.compact_child_nodes.any? { unsafe.call(_1) }
+        end
+        raise "bootstrap const_set cannot coexist with constant hooks, overrides, freezing or Array mutation" if unsafe.call(@ast)
+        @ast = @ast.copy(statements: @ast.statements.copy(body: body))
+      else
+        body = @ast.statements.body
+      end
       # A = Class.new(Base) { ... } / A = Module.new { } at the top level: the same as `class A < Base ... end`.
       # mod = Module.new { } in a local likewise: an anonymous module named after the local (`__anon_mod`), and
       # every later read of that local as a module/class argument (include, extend, prepend, raise, <) is the constant
