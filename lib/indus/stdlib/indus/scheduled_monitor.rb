@@ -6,12 +6,14 @@ class IndusScheduledMonitor < Monitor
     super()
     @scheduler = scheduler
     @waiters = []
+    @wait_generations = []
   end
 
   def enter
     until try_enter
       task = @scheduler.current_task
       @waiters << task
+      @wait_generations << task.wait_generation + 1
       @scheduler.park
     end
     nil
@@ -22,7 +24,7 @@ class IndusScheduledMonitor < Monitor
     super
     unless mon_locked?
       until @waiters.empty?
-        break if @scheduler.wake(@waiters.shift)
+        break if @scheduler.wake_registered(@waiters.shift, @wait_generations.shift)
       end
     end
     nil

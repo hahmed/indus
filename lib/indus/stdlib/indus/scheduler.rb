@@ -5,8 +5,8 @@ require_relative "scheduled_monitor"
 require_relative "condition_variable"
 
 class IndusTask
-  attr_reader :fiber, :scheduler, :joiners
-  attr_accessor :state, :error, :result
+  attr_reader :fiber, :scheduler, :joiners, :join_generations
+  attr_accessor :state, :error, :result, :wait_generation
   def initialize(fiber, scheduler)
     @fiber = fiber
     @scheduler = scheduler
@@ -14,10 +14,13 @@ class IndusTask
     @error = nil
     @result = nil
     @joiners = []
+    @join_generations = []
+    @wait_generation = 0
   end
 
   def add_joiner(task)
     @joiners << task
+    @join_generations << task.wait_generation + 1
     nil
   end
 end
@@ -67,7 +70,7 @@ class IndusScheduler
     end
     if task.state == :done
       until task.joiners.empty?
-        wake(task.joiners.shift)
+        wake_registered(task.joiners.shift, task.join_generations.shift)
       end
     end
     task
@@ -129,8 +132,16 @@ class IndusScheduler
     task
   end
 
+  # Queued notifications identify one park, never a subsequent wait.
+  def wake_registered(task, generation)
+    raise ThreadError, "task belongs to another scheduler" unless task.scheduler.equal?(self)
+    return false unless task.wait_generation == generation
+    wake(task)
+  end
+
   def park
     task = current_task
+    task.wait_generation += 1
     task.state = :blocked
     @blocked += 1
     Fiber.yield

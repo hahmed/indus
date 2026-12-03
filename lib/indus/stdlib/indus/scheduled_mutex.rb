@@ -8,6 +8,7 @@ class IndusScheduledMutex < Mutex
     super()
     @scheduler = scheduler
     @waiters = []
+    @wait_generations = []
   end
 
   def lock
@@ -15,6 +16,7 @@ class IndusScheduledMutex < Mutex
     until try_lock
       task = @scheduler.current_task
       @waiters << task
+      @wait_generations << task.wait_generation + 1
       @scheduler.park
     end
     self
@@ -23,7 +25,7 @@ class IndusScheduledMutex < Mutex
   def unlock
     super
     until @waiters.empty?
-      break if @scheduler.wake(@waiters.shift)
+      break if @scheduler.wake_registered(@waiters.shift, @wait_generations.shift)
     end
     self
   end

@@ -9,6 +9,13 @@ uses ordinary Fiber.yield returns to the queue. A task calling `park` instead
 becomes blocked and is not runnable until `wake(task)` succeeds. Duplicate wakeups
 return false and do not duplicate queue entries. Foreign-scheduler wakeups refuse.
 
+Lock, condition and join queues pair each task with the generation of its next
+park. Each park advances that generation; a queued wake succeeds only for its
+matching generation while the task is blocked. Thus a stale notification cannot
+wake a later unrelated wait or consume a condition signal intended for another
+waiter. Direct `wake(task)` deliberately targets the task's current wait.
+Task and generation queues are advanced together without yielding between them.
+
 `join(task)` returns the completed task and propagates its exception. In the
 root it drives scheduler steps until that target completes; from an active task
 it parks on the target's completion queue. Completion wakes all joiners.
