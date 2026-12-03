@@ -21,7 +21,8 @@ root it drives scheduler steps until that target completes; from an active task
 it parks on the target's completion queue. Completion wakes all joiners.
 `value(task)` returns the final Fiber result, not an intermediate yielded value.
 Self-join, foreign-scheduler join and no-progress deadlock are rejected. These
-are internal primitives; public Thread.new/join/value integration is still pending.
+are internal primitives; `require "indus/threads"` selects the separate bounded
+Thread.new/join/value interface described in [threads.md](threads.md).
 
 Task transitions:
 
@@ -40,7 +41,8 @@ Constraints:
 - Run/step/add belong to the creator's root Fiber. Tasks must also be created
   in that root, matching the current Fiber resumer restriction.
 - Scheduling is cooperative; there is no preemption, timer, I/O polling,
-  native parallelism, cancellation, or public Thread integration.
+  native parallelism or cancellation. The opt-in Thread wrapper has the same
+  cooperative and root-only spawning constraints.
 - Task handles are internal. Do not mutate their state externally or resume
   their Fibers outside the scheduler.
 - The scheduler retains task records for its lifetime, including completed
@@ -65,7 +67,7 @@ Constraints:
 - Programs that never add a task can still refuse compilation because the
   scheduler's empty task containers have no inferred element type. Host Ruby
   and a compiled scheduler with an established task type support empty queues.
-  Public Thread integration remains unimplemented.
+  The opt-in Thread wrapper does not remove this inference limitation.
 
 Host tests: `ruby test/host/scheduler_test.rb`.
 Compiled CRuby comparisons: `test/check test/programs/scheduler_*.rb`.

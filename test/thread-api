@@ -1,0 +1,38 @@
+#!/usr/bin/env ruby
+require "open3"
+require "tmpdir"
+require "rbconfig"
+
+root = File.expand_path("..", __dir__)
+Dir.chdir(root)
+checks = 0
+Dir.mktmpdir("indus-thread-api-") do |directory|
+  Dir["test/conformance/thread/*.rb"].sort.each do |fixture|
+    expected, error, status = Open3.capture3("timeout", "-k", "2", "30", RbConfig.ruby, fixture)
+    abort "CRuby failed: #{fixture}\n#{error}" unless status.success?
+    source = File.join(directory, File.basename(fixture))
+    File.write(source, "require \"indus/threads\"\n" + File.read(fixture))
+    [nil, "2"].each do |heap|
+      actual, error, status = Open3.capture3({ "INDUS_HEAP_MB" => heap }, "timeout", "-k", "2", "30", "bin/indus", source)
+      abort "Indus failed: #{fixture} heap=#{heap.inspect}\n#{error}" unless status.success?
+      abort "Output mismatch: #{fixture} heap=#{heap.inspect}\nexpected: #{expected.inspect}\nactual: #{actual.inspect}" unless actual == expected
+      checks += 1
+    end
+  end
+  refusals = {
+    "task spawning" => 'Thread.new { Thread.new { 1 } }.join',
+    "foreign Fiber spawning" => 'Thread.current; Fiber.new { Thread.new { 1 } }.resume',
+    "foreign Fiber initialization" => 'Fiber.new { Thread.new { 1 } }.resume',
+    "join timer" => 'Thread.new { 1 }.join(0)',
+    "cancellation" => 'Thread.new { 1 }.kill',
+  }
+  refusals.each_with_index do |(name, body), index|
+    source = File.join(directory, "refusal#{index}.rb")
+    File.write(source, "require \"indus/threads\"\n#{body}\n")
+    output, error, status = Open3.capture3("timeout", "-k", "2", "30", "bin/indus", source)
+    abort "Unsupported #{name} succeeded" if status.success?
+    abort "Unsupported #{name} crashed or timed out\n#{output}\n#{error}" if status.signaled? || [124, 137, 139].include?(status.exitstatus)
+    checks += 1
+  end
+end
+puts "thread API: #{checks} comparisons/refusals passed"

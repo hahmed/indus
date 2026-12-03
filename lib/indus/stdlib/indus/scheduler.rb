@@ -6,7 +6,7 @@ require_relative "condition_variable"
 
 class IndusTask
   attr_reader :fiber, :scheduler, :joiners, :join_generations
-  attr_accessor :state, :error, :result, :wait_generation
+  attr_accessor :state, :error, :result, :wait_generation, :thread, :input
   def initialize(fiber, scheduler)
     @fiber = fiber
     @scheduler = scheduler
@@ -16,6 +16,8 @@ class IndusTask
     @joiners = []
     @join_generations = []
     @wait_generation = 0
+    @input = nil
+    @thread = nil
   end
 
   def add_joiner(task)
@@ -26,6 +28,7 @@ class IndusTask
 end
 
 class IndusScheduler
+  def active_task = @active
   def initialize
     @root = Fiber.current
     @ready = []
@@ -54,7 +57,8 @@ class IndusScheduler
     @active = task
     task.state = :running
     begin
-      task.result = task.fiber.resume
+      task.result = task.fiber.resume(task.input)
+      task.input = nil
       unless task.fiber.alive?
         task.state = :done
       end

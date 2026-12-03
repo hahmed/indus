@@ -1639,6 +1639,10 @@ module Indus
     def self.bind(f, i)
       name, recv, *args = i.args
       t = of(f, recv)
+      if name == :resume && args.size > 1
+        return unless @settled && !provisional?(f, recv)
+        raise "Fiber#resume accepts at most one value" if classes_of(t)&.include?(:Fiber)
+      end
       # an element read whose container is still being typed: a scalar type now may widen to dyn (a mixed array);
       # binding to the scalar's method would be irreversible, so wait (the settled round decides)
       return if !@settled && %i[aget hget hval_at apop].include?(recv.op) && %i[sym bool nil float].include?(t) && (ct = of(f, recv.args[0])) && (arr(ct) || hsh(ct)) && !prelude?(f)
@@ -1830,6 +1834,8 @@ module Indus
         return
       end
       if name == :value && args.empty? && !(t.is_a?(Symbol) && @classes[t]) && !poly?(t) && t
+        return unless @settled && !provisional?(f, recv) # a provisional scalar receiver may still become a Thread
+        assume_type(f, i, recv)
         i.op = :nop; i.args = [recv]; i.ty = t; return # a finished Thread is its value (threads run at Thread.new)
       end
       if t == :int && (fn = fnq(:"__fd_#{name}")) # a file descriptor is an Integer: fd.puts, fd.write, fd.close

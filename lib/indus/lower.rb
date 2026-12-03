@@ -1934,6 +1934,9 @@ module Indus
     end
 
     def call(n)
+      if n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Fiber && n.name == :yield && (n.arguments&.arguments || []).size > 1
+        raise "Fiber.yield accepts at most one value"
+      end
       if n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Fiber && n.name == :new && !n.block && n.location.start_line > (Lower.prelude_lines || 0)
         raise "Fiber.new requires a block"
       end
@@ -1996,7 +1999,7 @@ module Indus
       end
       # a receiver known to be a user object: its method, whatever the name (size, push, to_s ...
       # all mean the class's own method, not the builtin shortcut below)
-      if n.receiver && !n.block && !n.receiver.is_a?(Prism::ConstantReadNode) && (k = kind_of(n.receiver)).is_a?(Symbol) && @classes[k] && (y = @yielders[n.name]) && y[0] && (k == y[0].name)
+      if n.receiver && !n.block && !n.receiver.is_a?(Prism::ConstantReadNode) && (k = kind_of(n.receiver)).is_a?(Symbol) && @classes[k] && (y = yielder_for(n.name, n.receiver)) && y[0]
         return inline_yielder(y, n.receiver, args, nil, :none) # obj.m without a block, m yields: inlined with block_given? false
       end
       if n.receiver && !n.receiver.is_a?(Prism::SelfNode) && (k = kind_of(n.receiver)).is_a?(Symbol) && (kk = @classes[k]) && kk.hidden&.[](n.name) && !(kk.hidden[n.name] == :protected && @klass && (@klass.equal?(kk) || (c = @klass.superclass; c = c.superclass while c && !c.equal?(kk); c)))
@@ -2697,7 +2700,7 @@ module Indus
       elsif n.name == :chr && args.empty? && n.receiver && (kind_of(n.receiver) == :str || n.receiver.is_a?(Prism::StringNode)) then emit(:call, [demand(:__str_chr), expr(n.receiver)])
       elsif n.name == :chr && args.size == 1 && n.receiver then emit(:call, [demand(:__utf8_encode), expr(n.receiver)]) # n.chr("UTF-8") / n.chr(Encoding::UTF_8)
       elsif n.name == :chr && args.empty? && n.receiver then emit(:chr, [expr(n.receiver)])
-      elsif n.name == :pass && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Thread then const(0) # no preemption: nothing to yield to
+      elsif n.name == :pass && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Thread && !@classes[:IndusThreadRuntime] then const(0) # no preemption: nothing to yield to
       elsif %i[lock sleep].include?(n.name) && n.receiver && @classes[:Mutex]
         emit(:mcall, [n.name, expr(n.receiver), *args.map { expr(_1) }])
       elsif %i[lock synchronize sleep].include?(n.name) || n.receiver.is_a?(Prism::ConstantReadNode) && (n.receiver.name == :Queue || n.receiver.name == :Mutex && !@classes[:Mutex])
@@ -2882,7 +2885,10 @@ module Indus
       elsif n.receiver && !n.receiver.is_a?(Prism::ConstantReadNode)
         # a method call on an object: resolved by Types once the receiver's class is known
         rv = expr(n.receiver)
-        emit(:mcall, [n.name, rv, *object_args(n, args, nil, rv)])
+        # The opt-in API guarantees Thread.current returns a Thread wrapper.
+        # Shape its defaults against Thread, not the scheduler's unrelated join.
+        thread_class = @classes[:Thread] if @classes[:IndusThreadRuntime] && rv.op == :call && rv.args[0].name == :"Thread.current"
+        emit(:mcall, [n.name, rv, *object_args(n, args, thread_class, rv)])
       elsif n.name == :new && n.receiver.nil? && @owner && (ok = @classes[@owner]) # `new` inside def self.x: this class
         obj = emit(:onew, [ok])
         (init = ok.find_method(:initialize)) && emit(:call, [init, obj, *method_args(init, args)])
@@ -2894,7 +2900,7 @@ module Indus
         if @classes.each_value.any? { |k| k.methods.key?(n.name) && (c = k.superclass; c = c.superclass while c && !c.equal?(@klass); c) } # a descendant overrides the reader with a def: dispatch
           emit(:mcall, [n.name, me_val])
         else emit(:fld_get, [me_val, @klass.ivar(iv)]) end # a bare attr_reader call inside a method
-      elsif n.receiver.nil? && (y = @yielders[n.name]) && (y[0].nil? || @klass && (y[0].name == @klass.name)) # a yielding method called without a block: inlined, block_given? false
+      elsif n.receiver.nil? && (y = yielder_for(n.name, nil)) && !y[2] # a yielding method called without a block: inlined, block_given? false
         inline_yielder(y, nil, args, nil, :none)
       else
         f = @funcs.fetch(n.name) { raise "unknown method #{n.name} (line #{n.location.start_line - (Lower.prelude_lines || 0)})" }
@@ -3321,8 +3327,12 @@ module Indus
         end
       when :new # Thread.new(args) { |params| body }: the thread runs to completion here (one legal
                 # schedule under the GVL: nothing else is required to run). Its value is the body's.
-        if recv.is_a?(Prism::ConstantReadNode) && recv.name == :Fiber
-          raise "Fiber.new arguments are not supported yet" unless args.empty?
+        if recv.is_a?(Prism::ConstantReadNode) && (recv.name == :Fiber || recv.name == :Thread && @classes[:IndusThreadRuntime])
+          thread = recv.name == :Thread
+          raise "Thread.new accepts at most one argument" if thread && args.size > 1
+          raise "Fiber.new arguments are not supported yet" unless thread || args.empty?
+          emit(:call, [demand(:__thread_check_spawn)]) if thread
+          input = thread && args[0] ? expr(args[0]) : nil_const
           bp = n.block.parameters
           if bp
             raise "Fiber block parameter form is not supported yet" unless bp.is_a?(Prism::BlockParametersNode) && bp.locals.empty?
@@ -3341,7 +3351,8 @@ module Indus
           closure = closure_value(inputs, free_locals(n.block.body, inputs).select { |nm| @locals.key?(lname(nm)) }, body)
           parent = expr(Prism.parse("Fiber.current").value.statements.body.first)
           record = intrinsic(:__fiber_context_from_closure, [closure, emit(:mcall, [:record, parent]), const(262144)])
-          return emit(:call, [demand(:__fiber_wrap), record, parent])
+          fiber = emit(:call, [demand(:__fiber_wrap), record, parent])
+          return thread ? emit(:call, [demand(:__thread_spawn), fiber, input]) : fiber
         end
         if recv.is_a?(Prism::ConstantReadNode) && recv.name == :Thread
           @eager_thread_used = true
@@ -3789,13 +3800,17 @@ module Indus
       while klass
         candidate = @class_yielders&.[]([klass.name, name])
         return candidate if candidate
+        return nil if klass.methods.key?(name) # an ordinary override hides an inherited yielder
         klass = klass.superclass
       end
-      candidates = (@class_yielders || {}).select { |(owner, method), _| method == name }.values
-      if candidates.size > 1 && kind.nil?
+      # Only a bare call can reach a top-level yielder. A known receiver must
+      # never inherit an unrelated class's entry from the legacy name table.
+      global = @yielders[name]
+      return global if receiver.nil? && global && global[0].nil? && !global[2]
+      if kind.nil? && receiver && (@class_yielders || {}).keys.any? { |(_, method)| method == name }
         raise "ambiguous yielding method #{name}: receiver class is not known"
       end
-      @yielders[name]
+      nil
     end
 
     def inline_yielder((klass, d), recv, args, params, body)
@@ -4558,7 +4573,7 @@ module Indus
     def closure_block?(n)
       return false unless n.is_a?(Prism::CallNode) && n.block.is_a?(Prism::BlockNode)
       return true if n.receiver.nil? && %i[lambda proc].include?(n.name)
-      return true if n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && %i[Proc Fiber].include?(n.receiver.name)
+      return true if n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && (%i[Proc Fiber].include?(n.receiver.name) || n.receiver.name == :Thread && @classes[:IndusThreadRuntime])
       return true if n.receiver.nil? && (f = @funcs[n.name]) && (d = @defs_by_func[f]) && d.parameters&.block
       # a method with &blk on self, or on an object whose class the pre-typing knows
       k = n.receiver.nil? ? @klass : ((kd = kind_of(n.receiver)).is_a?(Symbol) ? @classes[kd] : nil)
@@ -4641,7 +4656,8 @@ module Indus
       if n.receiver.nil? && (f = @funcs[n.name]) && (d = @defs_by_func[f]) && d.parameters&.block
         return emit(:call, [f, *call_args(f, args), bv])
       end
-      if n.receiver.nil? && (y = @yielders[n.name])
+      y = yielder_for(n.name, n.receiver)
+      if n.receiver.nil? && y && y[0].nil? && !y[2]
         return emit(:call, [yield_variant(n.name, y[1]), *args.map { expr(_1) }, bv])
       end
       if %i[each map select reject].include?(n.name) && n.receiver # arr.each(&b)
@@ -4652,7 +4668,7 @@ module Indus
         return emit(:call, [sf, *call_args(sf, args), bv])
       end
       # obj.m(&pr) where m yields (inlined only): inline it with a block whose body calls the proc value with the yielded arguments
-      if n.receiver && (y = @yielders[n.name]) && y[0] && (kd = kind_of(n.receiver)).is_a?(Symbol) && (kd == y[0].name || @classes[kd] && (c = @classes[kd]; c = c.superclass while c && !c.equal?(y[0]); c))
+      if y && y[0]
         yargs = yield_arities(y[1]).max || 0
         params = (0...yargs).map { :"__ya#{_1}" }
         hidden = :"__blkv#{@f.blocks.size}"
