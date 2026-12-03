@@ -209,6 +209,11 @@ module Indus
               end
               changed = true if dest == :strbuf && of(f, v) == :str && make_cell(f, v, i)
             end
+            if @settled && i.op == :native_call
+              i.args.drop(1).each do |operand|
+                raise "native operands must be exactly :int, got #{of(f, operand).inspect}" unless of(f, operand) == :int
+              end
+            end
             if i.op == :raise && (t = of(f, i.args[0])) && join(@exc_type, t) != @exc_type then @exc_type = join(@exc_type, t); changed = true end
             bind(f, i) if i.op == :mcall
             if i.op == :call && (c = i.args[0]).cls && poly?(pt = of(f, i.args[1])) && !c.name.to_s.end_with?("#initialize")
@@ -2305,6 +2310,7 @@ module Indus
       when :fld_set_i then of(f, a[2])
       when :sascii then :bool
       when :sclen then :int
+      when :native_call then :int
       when :context_switch_value then :dyn
       when :shl, :shr, :to_i, :alen, :ipow, :rawld, :rawld32, :gbase, :adrlbl, :rawst, :rawmmap, :rawmunmap, :context_switch, :context_capture, :trap, :fbits, :lsr, :clz, :umulh, :wmul, :wadd, :wsub, :handle then :int
       when :cmp, :ucmp, :isa, :isa_dyn then :bool

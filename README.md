@@ -16,6 +16,11 @@ hashes, a collector written in Ruby) is embedded in the executable. The
 compiler is written in Ruby and produces standalone executables for macOS
 and Linux.
 
+An experimental embedding API can explicitly opt in to in-process native calls
+with `Indus.compile(source, native: registry)`. Unlike the default path, these
+units depend on the libraries registered by the embedding application and cannot
+be emitted as standalone executables. See [the native boundary](docs/openssl-boundary.md).
+
 Named after the Indus Valley: source, flow, execution.
 
 ## Try it

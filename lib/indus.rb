@@ -24,6 +24,7 @@
 gem "prism", "= 1.8.2" rescue nil
 require "prism"
 require "fiddle"
+require_relative "indus/native"
 %w[ir regex pretype lower types ranges passes peephole escape gc magic rt/blob asm context regalloc codegen metal macho elf].each { require_relative "indus/#{_1}" }
 
 module Indus
@@ -121,7 +122,9 @@ module Indus
     "\n" + expand_required_file(path, seen) + "\ntrue\n"
   end
 
-  def self.compile(src, standalone: nil, file: nil)
+  def self.compile(src, standalone: nil, file: nil, native: nil)
+    raise Native::Error, "native calls support only in-process compilation" if native && standalone
+    native&.seal
     src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd, {}, file: file || "main.rb")
     user_src = src
     src = PRELUDE_CORE + "\n" + src          # Float#to_s and friends, in Ruby
@@ -129,6 +132,7 @@ module Indus
     Lower.prelude_lines = src.count("\n") - user_src.count("\n") # __LINE__ counts from the user's first line
     Types.reset!
     lower = Lower.new(src)
+    lower.native_registry = native
     funcs = lower.run
     funcs.each { Passes.trivial_phis(_1) } # dead statement-valued phis would confuse typing
     Types.standalone = standalone
@@ -148,6 +152,7 @@ module Indus
     Escape.run(funcs, lower.classes, lower.user_family_defs) unless ENV["NOESCAPE"]
     $stderr.puts funcs.map(&:dump) if ENV["DUMP"]
     asm = Asm.new
+    asm.instance_variable_set(:@native_registry, native)
     asm.gc_table = GC::Table.new(lower.classes)
     asm.write_addr = Metal::LIBC["write"].to_i unless standalone
     (asm.mmap_addr = Metal::LIBC["mmap"].to_i; asm.munmap_addr = Metal::LIBC["munmap"].to_i) unless standalone
@@ -227,6 +232,7 @@ module Indus
     $stderr.puts "seam extras: #{extra.map(&:name).inspect}" if ENV["SEAM_LOG"]
     [f, *extra].each do |g|
       raise "context captures in runtime-compiled code need per-unit type maps" if g.all.any? { |i| i.op == :context_capture }
+      raise Native::Error, "native calls unsupported in runtime method recompilation" if g.all.any? { |i| i.op == :native_call }
       g.all.each { |i| raise RequireError, i.load_refusal if i.load_refusal }
       Passes.run(g)
     end

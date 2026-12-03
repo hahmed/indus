@@ -1,0 +1,81 @@
+# Explicit native bindings for the opt-in in-process compiler boundary.
+# No extension loading, callback trampolines, or process-global symbol lookup.
+require "fiddle"
+
+module Indus
+  module Native
+    class Error < StandardError; end
+
+    class Signature
+      ARGUMENTS = %i[int32 size_t pointer].freeze
+      RESULTS = [*ARGUMENTS, :void].freeze
+
+      attr_reader :name, :arguments, :result, :address, :library
+
+      def initialize(library, name, arguments:, result:)
+        unless name.is_a?(String) && !name.empty? && !name.include?("\0")
+          raise Error, "native symbol must be a nonempty String without NUL"
+        end
+        unless arguments.is_a?(Array) && arguments.size <= 9 && arguments.all? { ARGUMENTS.include?(_1) }
+          raise Error, "native signature supports at most nine fixed int32/size_t/pointer arguments; no callbacks or variadics"
+        end
+        raise Error, "unsupported native result #{result.inspect}" unless RESULTS.include?(result)
+
+        @library = library
+        @name = name.dup.freeze
+        @arguments = arguments.dup.freeze
+        @result = result
+        @address = library.symbol(@name)
+        freeze
+      end
+    end
+
+    class Library
+      attr_reader :path
+
+      def initialize(path)
+        unless path.is_a?(String) && !path.empty? && !path.include?("\0")
+          raise Error, "native library needs an explicit nonempty path without NUL"
+        end
+        @path = path.dup.freeze
+        @handle = Fiddle.dlopen(@path)
+      rescue Fiddle::DLError => error
+        raise Error, "native library load failed: #{error.message}"
+      end
+
+      def symbol(name)
+        @handle[name]
+      rescue Fiddle::DLError => error
+        raise Error, "native symbol #{name.inspect} unavailable: #{error.message}"
+      end
+    end
+
+    class Registry
+      def initialize
+        @bindings = {}
+        @sealed = false
+      end
+
+      def bind(key, library:, symbol:, arguments:, result:)
+        raise Error, "native registry is sealed" if @sealed
+        raise Error, "native binding key must be a Symbol" unless key.is_a?(Symbol)
+        raise Error, "duplicate native binding #{key}" if @bindings.key?(key)
+        raise Error, "native binding requires an owned Library" unless library.is_a?(Library)
+
+        @bindings[key] = Signature.new(library, symbol, arguments: arguments, result: result)
+      end
+
+      def fetch(key)
+        @bindings.fetch(key) { raise Error, "unregistered native binding #{key.inspect}" }
+      end
+
+      # Each signature retains its Library, which retains the actual dlopen handle.
+      # No close API: a unit must never outlive its function addresses.
+      def seal
+        @sealed = true
+        @bindings.freeze
+        freeze
+      end
+    end
+  end
+end

@@ -589,6 +589,22 @@ module Indus
           @asm.cbz(reg(i.args[0]), f_); @asm.adr(0, :__true); @asm.mov_imm(1, 4); @asm.b(dn); @asm.label(f_); @asm.adr(0, :__false); @asm.mov_imm(1, 5); @asm.label(dn)
           @asm.bl(:rt_str_new); @asm.mov(d, 0)
         when :puts_str then @asm.mov(0, reg(i.args[0], 0)); @asm.bl(:rt_puts_str)
+        when :native_call
+          raise "native calls support only in-process compilation" if @asm.os
+          signature, *arguments = i.args
+          raise "native operands must be exactly :int" unless arguments.all? { _1.ty == :int }
+          if arguments.size == 9
+            @asm.emit(0xD10043FF) # sub sp, sp, #16; reserve before writing below SP
+            @asm.stur(reg(arguments[8], 9), 31, 0)
+          end
+          arguments.first(8).each_with_index { |v, k| @asm.mov(k, reg(v, k)) }
+          @asm.mov_imm(16, signature.address); @asm.blr(16)
+          @asm.emit(0x910043FF) if arguments.size == 9 # add sp, sp, #16
+          case signature.result
+          when :void then @asm.mov_imm(d, 0)
+          when :int32 then @asm.emit(0x93407C00 | d) # sxtw xd, w0
+          else @asm.mov(d, 0)
+          end
         when :sys # a file primitive by name, integer args/result: libc in-process, the raw syscall standalone
           name, *a = i.args
           if (addr = @asm.libm&.[](name))

@@ -22,6 +22,8 @@ module Indus
     # symbols are small integers, interned at compile time
     def sym_id(name) = (@syms ||= {})[name.to_sym] ||= @syms.size + 1
 
+    attr_accessor :native_registry
+
     def initialize(src) = (@ast, @funcs, @classes, @consts = Lower.normalize(Prism.parse(src).value), {}, {}, {})
 
     # `def m ... rescue ... end` is a def whose body is a begin: give it the statements body
@@ -2210,6 +2212,7 @@ module Indus
       if n.receiver.nil? && n.name.to_s.start_with?("__") && !@funcs[n.name] && !(@klass && @klass.find_method(n.name))
         return (r = emit(:shl, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shl_raw
         return (r = emit(:shr, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shr_raw
+        raise "native calls reject blocks" if n.name == :__native_call && n.block
         return intrinsic(n.name, args) # the GC prelude's raw memory access
       end
       if n.name == :-@ && args.empty? # unary minus: 0 - x
@@ -2989,6 +2992,12 @@ module Indus
       when :__hkey_p then emit(:hkey, [expr(args[0]), expr(args[1])])
       when :__hset_raw then emit(:hset_raw, [expr(args[0]), expr(args[1]), expr(args[2])]) # store into a hash in its own representation (tagged key/value unboxed), no widening
       # the five file primitives, libc in-process (a standalone binary needs the syscalls; refused until then)
+      when :__native_call
+        raise "native calls require an explicit registry" unless native_registry
+        raise "native calls reject blocks and need a literal binding Symbol" if !args.first.is_a?(Prism::SymbolNode)
+        signature = native_registry.fetch(args.first.unescaped.to_sym)
+        raise "native call arity mismatch" unless args.size - 1 == signature.arguments.size
+        emit(:native_call, [signature, *args.drop(1).map { expr(_1) }])
       when :__sys_open then emit(:sys, [:open, expr(args[0]), expr(args[1])])   # open(path, O_RDONLY): no mode (libc open is variadic; Apple arm64 passes variadic args on the stack)
       when :__sys_creat then emit(:sys, [:creat, expr(args[0]), expr(args[1])]) # creat(path, mode) = open(path, O_WRONLY|O_CREAT|O_TRUNC, mode), not variadic
       when :__sys_read then emit(:sys, [:read, expr(args[0]), expr(args[1]), expr(args[2])])
