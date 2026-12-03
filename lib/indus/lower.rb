@@ -173,8 +173,6 @@ module Indus
     end
 
     def run
-      families = BootstrapClasses.new
-      @ast = families.run(@ast)
       body = bootstrap_constants(@ast.statements.body)
       if @bootstrap_constants
         generated = @bootstrap_constant_names.values.flat_map { |names| names.select { |_, kind| kind == :generated }.keys }
@@ -198,6 +196,11 @@ module Indus
       else
         body = @ast.statements.body
       end
+      families = BootstrapClasses.new
+      @ast = families.expand(@ast)
+      @ast = Namespaces.new.run(@ast)
+      @ast = families.resolve(@ast)
+      body = @ast.statements.body
       # A = Class.new(Base) { ... } / A = Module.new { } at the top level: the same as `class A < Base ... end`.
       # mod = Module.new { } in a local likewise: an anonymous module named after the local (`__anon_mod`), and
       # every later read of that local as a module/class argument (include, extend, prepend, raise, <) is the constant
@@ -478,7 +481,6 @@ module Indus
       @top_consts = body.grep(Prism::ConstantWriteNode).map(&:name) # the program's top-level constants
       @class_const_owners = Hash.new { |h, k| h[k] = [] } # const name -> classes (and modules) that define it
       @mod_const_owners.each { |x, owners| @class_const_owners[x].concat(owners) }
-      families.classes.each { |name, owner| @class_const_owners[name.split("::").last.to_sym] << owner.to_sym }
       cdefs.each { |c| (c.body&.body || []).grep(Prism::ConstantWriteNode).each { |w| @class_const_owners[w.name] << c.constant_path.name } }
       (@singleton_consts || []).each { |(cn, w)| @class_const_owners[w.name] << cn } # `class << self; X = v`: X is the class's for lookup purposes
       class_consts = cdefs.flat_map { |c| (c.body&.body || []).grep(Prism::ConstantWriteNode).map { |w| w.copy(name: :"#{c.constant_path.name}::#{w.name}") } + (c.body&.body || []).grep(Prism::ClassVariableWriteNode) } + (@singleton_consts || []).map { |(cn, w)| w.copy(name: :"#{cn}::#{w.name}") } # @@x = v in a class body: run first, like a constant
@@ -592,6 +594,9 @@ module Indus
         src = c.send(:source); loc = c.location
         c.copy(body: Prism::StatementsNode.new(src, 0, loc, 0, extra + (c.body&.body || [])))
       end
+      # Hoisting nested declarations must not move an earlier superclass behind
+      # its top-level subclass (for example Thread::Mutex and scheduled locks).
+      cdefs = cdefs.sort_by { _1.location.start_offset }
       cdefs.each do |c|
         sup = c.superclass && @classes.fetch(c.superclass.name) { raise "superclass #{c.superclass.name} must be defined first" }
         k = @classes[c.constant_path.name] = Klass.new(c.constant_path.name, sup)
@@ -1608,8 +1613,8 @@ module Indus
         emit(:fld_set, [me_val, @klass.ivar(n.name), v]); v
       when Prism::ConstantReadNode
         if n.name == :ARGV then emit(:anew, [const(0), emit(:sconst, [""])]) # no arguments: an empty array of strings (ARGV[k] is nil, ARGV.size 0)
-        elsif (o = const_owner(n.name)) then emit(:gget, [:"#{o}::#{n.name}"]) # a class's constant, found lexically
-        elsif (@classes[n.name] || @modules.include?(n.name)) && !has_const?(n.name) then emit(:sconst, [n.name.to_s]).tap { _1.class_origin = n } # preserve a class/module value's identity separately from its String representation
+        elsif @classes[n.name] || @modules.include?(n.name) then emit(:sconst, [n.name.to_s]).tap { _1.class_origin = n }
+        elsif (o = const_owner(n.name)) then emit(:gget, [:"#{o}::#{n.name}"])
         else emit(:gget, [n.name]) end
       when Prism::ConstantWriteNode
         v = expr(n.value); emit(:gset, [n.name, v]); v
@@ -2504,16 +2509,21 @@ module Indus
         return emit(:sconst, ["#<UnboundMethod: #{n.receiver.name}##{nm}>"]) if n.name == :instance_method # a method object: bind(obj).call is the call (below)
         c = const(has && (n.name == :private_method_defined? ? kk.hidden&.[](nm) : !kk.hidden&.[](nm)) ? 1 : 0); c.ty = :bool; c
       elsif n.name == :const_get && n.receiver.is_a?(Prism::ConstantReadNode) && args.size == 1 && (args[0].is_a?(Prism::SymbolNode) || args[0].is_a?(Prism::StringNode))
+        raise "const_get block arguments unsupported" if n.block
         cn = args[0].unescaped.to_sym
         if n.receiver.name == :Object then expr(Prism::ConstantReadNode.new(n.send(:source), 0, n.location, 0, cn))
-        else emit(:gget, [:"#{n.receiver.name}::#{cn}"]) end
+        else
+          full = :"#{n.receiver.name}::#{cn}"
+          raise "const_get needs a known scoped constant: #{full}" unless @classes[full] || @modules.include?(full) || has_const?(full)
+          expr(Prism::ConstantReadNode.new(n.send(:source), 0, n.location, 0, full))
+        end
       elsif n.name == :const_defined? && n.receiver.is_a?(Prism::ConstantReadNode) && args.size == 1 && (args[0].is_a?(Prism::SymbolNode) || args[0].is_a?(Prism::StringNode))
         cn = args[0].unescaped.to_sym
-        known = n.receiver.name == :Object ? (@classes.key?(cn) || @modules.include?(cn) || has_const?(cn) || %i[String Integer Float Array Hash Symbol Object Kernel Comparable Enumerable Math Struct].include?(cn)) : has_const?(:"#{n.receiver.name}::#{cn}")
+        known = n.receiver.name == :Object ? (@classes.key?(cn) || @modules.include?(cn) || has_const?(cn) || %i[String Integer Float Array Hash Symbol Object Kernel Comparable Enumerable Math Struct].include?(cn)) : (has_const?(:"#{n.receiver.name}::#{cn}") || @classes.key?(:"#{n.receiver.name}::#{cn}") || @modules.include?(:"#{n.receiver.name}::#{cn}"))
         c = const(known ? 1 : 0); c.ty = :bool; c
-      elsif n.name == :constants && args.empty? && n.receiver.is_a?(Prism::ConstantReadNode) && @classes[n.receiver.name]
+      elsif n.name == :constants && args.empty? && n.receiver.is_a?(Prism::ConstantReadNode) && (@classes[n.receiver.name] || @modules.include?(n.receiver.name))
         pfx = "#{n.receiver.name}::"
-        pack_values(const_names.select { _1.to_s.start_with?(pfx) }.map { |cn| c = const(sym_id(cn.to_s.delete_prefix(pfx))); c.ty = :sym; c })
+        pack_values(const_names.select { _1.to_s.start_with?(pfx) && !_1.to_s.delete_prefix(pfx).include?("::") }.map { |cn| c = const(sym_id(cn.to_s.delete_prefix(pfx))); c.ty = :sym; c })
       elsif n.name == :members && args.empty? && n.receiver.is_a?(Prism::ConstantReadNode) && @struct_fields&.[](n.receiver.name)
         pack_values(@struct_fields[n.receiver.name].map { |fl| c = const(sym_id(fl.to_s)); c.ty = :sym; c })
       elsif n.name == :superclass && args.empty? && n.receiver.is_a?(Prism::ConstantReadNode) && @classes[n.receiver.name]
@@ -2785,9 +2795,9 @@ module Indus
       elsif n.name == :chr && args.size == 1 && n.receiver then emit(:call, [demand(:__utf8_encode), expr(n.receiver)]) # n.chr("UTF-8") / n.chr(Encoding::UTF_8)
       elsif n.name == :chr && args.empty? && n.receiver then emit(:chr, [expr(n.receiver)])
       elsif n.name == :pass && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Thread && !@classes[:IndusThreadRuntime] then const(0) # no preemption: nothing to yield to
-      elsif %i[lock sleep].include?(n.name) && n.receiver && @classes[:Mutex]
+      elsif %i[lock sleep].include?(n.name) && n.receiver && (@classes[:Mutex] || @classes[:"Thread::Mutex"])
         emit(:mcall, [n.name, expr(n.receiver), *args.map { expr(_1) }])
-      elsif %i[lock synchronize sleep].include?(n.name) || n.receiver.is_a?(Prism::ConstantReadNode) && (n.receiver.name == :Queue || n.receiver.name == :Mutex && !@classes[:Mutex])
+      elsif %i[lock synchronize sleep].include?(n.name) || n.receiver.is_a?(Prism::ConstantReadNode) && (n.receiver.name == :Queue || n.receiver.name == :Mutex && !(@classes[:Mutex] || @classes[:"Thread::Mutex"]))
         raise "#{n.name}: threads run to completion at Thread.new here; anything that would observe interleaving is not supported"
       elsif n.name == :delete && n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :File
         emit(:call, [demand(:__file_delete), expr(args[0])])
@@ -4126,7 +4136,7 @@ module Indus
       when Prism::BackReferenceReadNode, Prism::NumberedReferenceReadNode then str.(nil) # $& $` $' $1: set only after a match; no match is in flight at compile time -- nil (as Ruby answers with no last match)
       when Prism::GlobalVariableReadNode then str.(global_assigned?(@ast, v.name) || %i[$stdout $stderr $stdin $0 $PROGRAM_NAME $~ $! $; $, $/ $\\ $_ $DEBUG $VERBOSE $LOAD_PATH $LOADED_FEATURES].include?(v.name) ? "global-variable" : nil) # assigned somewhere, or predefined
       when Prism::ArrayNode then (v.elements.all? { |e| !e.is_a?(Prism::ConstantReadNode) && !e.is_a?(Prism::ConstantPathNode) && !e.is_a?(Prism::CallNode) || defined_known?(e) } ? str.("expression") : str.(nil)) # [A, B]: every element must be defined
-      when Prism::ConstantReadNode then str.(@classes[v.name] || @modules.include?(v.name) || @class_const_owners&.key?(v.name) || %i[Integer Float String Array Hash Symbol NilClass Comparable Kernel Object Math].include?(v.name) ? "constant" : nil)
+      when Prism::ConstantReadNode then str.(@classes[v.name] || @modules.include?(v.name) || @class_const_owners&.key?(v.name) || has_const?(v.name) || %i[Integer Float String Array Hash Symbol NilClass Comparable Kernel Object Math].include?(v.name) ? "constant" : nil)
       when Prism::ConstantPathNode # Mod::X / ::X: the parent must be a known class/module and hold X
         if v.parent.nil? then str.(defined_known?(Prism::ConstantReadNode.new(v.send(:source), 0, v.location, 0, v.name)) ? "constant" : nil)
         else
@@ -4855,10 +4865,10 @@ module Indus
     def prelude_class?(k) = PRELUDE_CLASSES.include?(k.name) || k.name.to_s.start_with?("__")
 
     def has_const?(name) # Klass::X or a top-level X
-      cn, x = name.to_s.split("::", 2)
-      x ? @class_const_owners[x.to_sym].include?(cn.to_sym) : @top_consts&.include?(name.to_sym)
+      cn, separator, x = name.to_s.rpartition("::")
+      separator.empty? ? @top_consts&.include?(name.to_sym) : @class_const_owners[x.to_sym].include?(cn.to_sym)
     end
-    def const_names = @class_const_owners.flat_map { |x, owners| owners.map { |o| :"#{o}::#{x}" } }
+    def const_names = (@class_const_owners.flat_map { |x, owners| owners.map { |o| :"#{o}::#{x}" } } + @classes.keys + @modules).uniq
 
     def const_owner(name)
       return nil unless @class_const_owners && !@class_const_owners[name].empty?

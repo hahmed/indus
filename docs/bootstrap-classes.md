@@ -43,8 +43,9 @@ the behavioral oracle. CRuby output is the reference.
   body statements, and a declared superclass and target namespace.
 - The allocation and registration must be the two loop statements, or the exact
   four-statement singleton-definition form above. No other bootstrap effects.
-- Target namespaces must currently be top-level and cannot be Object. Nested
-  target resolution needs a proper fix to the compiler's flat namespace model.
+- Nested target namespaces and superclasses use the shared qualified-name index
+  and lexical scopes (see `namespaces.md`). Object itself remains an unsupported
+  registration target for this bounded elaboration.
 - Methods need literal define_method names and blocks/lambdas. Explicit super,
   defaults and rest arguments reuse ordinary method lowering; implicit super is
   refused because converting it to a normal def would change Ruby behavior.

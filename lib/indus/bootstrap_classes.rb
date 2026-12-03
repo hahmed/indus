@@ -1,3 +1,5 @@
+require_relative "namespaces"
+
 module Indus
   # Elaborate finite, standalone class-family loops into ordinary declarations.
   # No user Ruby is executed by the compiler. Captured Strings remain shared roots.
@@ -28,7 +30,8 @@ module Indus
       changes.empty? ? node : node.copy(**changes)
     end
 
-    def run(ast)
+    def expand(ast)
+      @names = Namespaces.new.index(ast)
       body = statements(ast.statements.body)
       return ast if @classes.empty?
       if !(@classes.keys & (@declarations.keys + @constants)).empty? || !(@declarations.keys & @constants).empty?
@@ -68,11 +71,16 @@ module Indus
         node
       end
       ast = ast.copy(statements: ast.statements.copy(body: @roots + body))
+      ast
+    end
+
+    def resolve(ast)
+      return ast if @classes.empty?
       rewrite(ast) do |node|
         if node.is_a?(Prism::DefinedNode) && node.value.is_a?(Prism::CallNode) && %i[const_get const_defined?].include?(node.value.name)
           raise "class-family defined? lookup queries unsupported"
         end
-        name = path(node)&.delete_prefix("Object::") if node.is_a?(Prism::ConstantPathNode)
+        name = path(node)&.delete_prefix("Object::") if node.is_a?(Prism::ConstantPathNode) || node.is_a?(Prism::ConstantReadNode)
         if node.is_a?(Prism::CallNode) && %i[const_get const_defined?].include?(node.name) && node.receiver
           argument = node.arguments&.arguments&.first
           if argument.is_a?(Prism::StringNode) || argument.is_a?(Prism::SymbolNode)
@@ -126,15 +134,15 @@ module Indus
       end
     end
 
-    def statements(nodes, namespace = nil)
+    def statements(nodes, namespace = nil, scopes = [])
       nodes.flat_map do |node|
         if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
-          name = [namespace, path(node.constant_path)].compact.join("::")
+          name, outer = @names.header(node)
           @declarations[name] = node
-          next [node.body ? node.copy(body: node.body.copy(body: statements(node.body.body, name))) : node]
+          next [node.body ? node.copy(body: node.body.copy(body: statements(node.body.body, name, [name, *outer]))) : node]
         end
         @constants << [namespace, node.name].compact.join("::") if node.is_a?(Prism::ConstantWriteNode)
-        expanded = family(node, namespace)
+        expanded = family(node, namespace, scopes)
         expanded || [node]
       end
     end
@@ -183,7 +191,7 @@ module Indus
         receiver: singleton ? Prism::SelfNode.new(node.send(:source), 0, node.location, 0) : nil)
     end
 
-    def family(node, namespace)
+    def family(node, namespace, scopes)
       return unless node.is_a?(Prism::CallNode) && node.name == :each && node.receiver.is_a?(Prism::ArrayNode) && node.block.is_a?(Prism::BlockNode)
       contents = node.block.body&.body || []
       allocation = contents.first
@@ -198,9 +206,9 @@ module Indus
       variable = ps.requireds.first.name
       raise "class-family local aliases collide" if variable == allocation.name
       raise "class-family cannot overwrite an outer local" unless node.block.locals.include?(allocation.name)
-      target = registration.receiver.nil? || registration.receiver.is_a?(Prism::SelfNode) ? namespace : path(registration.receiver)
+      target = registration.receiver.nil? || registration.receiver.is_a?(Prism::SelfNode) ? namespace : @names.lookup_at(registration.receiver, scopes, node.location.start_offset)
       raise "class-family target must be a declared namespace" unless @declarations.key?(target)
-      if target == "Object" || target.include?("::")
+      if target == "Object"
         raise "class-family nested namespace resolution is not supported yet"
       end
       args = registration.arguments&.arguments || []
@@ -209,10 +217,11 @@ module Indus
       end
       superclass = (factory.arguments&.arguments || [])
       raise "class-family needs one declared superclass" unless superclass.size == 1
-      base = superclass.first.is_a?(Prism::SelfNode) ? namespace : path(superclass.first)
-      base = "#{namespace}::#{base}" if namespace && @declarations.key?("#{namespace}::#{base}")
+      base = superclass.first.is_a?(Prism::SelfNode) ? namespace : @names.lookup_at(superclass.first, scopes, node.location.start_offset)
       raise "class-family superclass must be a declared class" unless @declarations[base].is_a?(Prism::ClassNode)
-      raise "class-family nested superclass resolution unsupported" if base.include?("::")
+      if (Namespaces::CORE_CLASSES - %w[Object BasicObject]).include?(base)
+        raise "class-family native value superclasses unsupported"
+      end
       raise "class-family factory block parameters unsupported" if factory.block && (!factory.block.is_a?(Prism::BlockNode) || factory.block.parameters)
       singleton_body = []
       if contents.size == 4
@@ -250,7 +259,7 @@ module Indus
         methods += singleton_body.map { method_definition(_1, [variable, root], singleton: true) }
         body = Prism::StatementsNode.new(node.send(:source), 0, node.location, 0, methods)
         Prism::ClassNode.new(node.send(:source), 0, node.location, 0, [], node.location, constant(node, full), node.location,
-          constant(node, base.split("::").last), body, node.location, full.to_sym)
+          constant(node, base), body, node.location, full.to_sym)
       end
     end
   end
