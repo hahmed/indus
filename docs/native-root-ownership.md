@@ -37,12 +37,12 @@ cleanup protocol. Unreachable non-rooted owners also need a real lifetime policy
 this proof does not establish one. Do not add a fake public close method to the
 OpenSSL wrapper to evade those requirements.
 
-A separate source-order probe also found that a constant's constructor currently
-runs before a preceding top-level puts: expected `before, initialize, after`,
-observed `initialize, before, after`. Constant initializer hoisting must be repaired
-(or refused where observable) before using it to initialize native application
-state. The rooted-owner proof has no preceding user side effect; it does not
-establish general initialization-order compatibility.
+A separate source-order probe found constant constructors running before a
+preceding top-level puts. This is now repaired: namespace declarations remain
+indexed early, but their initializer actions execute at their source positions.
+`test/programs/constant_initializer_order.rb` compares ordering with CRuby across
+module/class constants, nested namespaces, reopenings, and an inherited hook.
+This does not establish complete dynamic class-body execution compatibility.
 
 The immediate finding is that the existing field representation and collector
 can retain a native-backed root. A native allocation ledger or new GC mechanism

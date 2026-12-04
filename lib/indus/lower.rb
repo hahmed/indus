@@ -522,8 +522,14 @@ module Indus
         (st.body&.body || []).each { |c| out << [:mod_hook, c.name == :extend ? :extended : :included, c.arguments.arguments[0].name, st.constant_path.name] if c.is_a?(Prism::CallNode) && %i[extend include].include?(c.name) && c.receiver.nil? && c.arguments&.arguments&.size == 1 && c.arguments.arguments[0].is_a?(Prism::ConstantReadNode) }
         out
       end
-      top = (body - (defs - @def_versions.keys) - mods - structs).flat_map { |st| st.is_a?(Prism::ClassNode) ? inherited_hook.(st) + (@redefine_markers[st] ? [[:redefine, *@redefine_markers[st]]] : []) : [st] } # a re-opening that redefines methods, or a second `def f`: a slot write at its position
-      top = class_consts + mod_consts + top
+      positioned = (body - (defs - @def_versions.keys) - mods - structs).flat_map do |st|
+        actions = st.is_a?(Prism::ClassNode) ? inherited_hook.(st) + (@redefine_markers[st] ? [[:redefine, *@redefine_markers[st]]] : []) : [st]
+        actions.map { |action| [st.location.start_offset, action] }
+      end
+      # Declarations are indexed early; their initializer effects still belong at
+      # their source positions, not before the program's first statement.
+      positioned.concat((class_consts + mod_consts).map { |st| [st.location.start_offset, st] })
+      top = positioned.sort_by.with_index { |(offset, _), order| [offset, order] }.map(&:last)
       @mod_ivars = mod_ivars
       # methods that take a block (contain yield) are inlined at call sites with a literal block;
       # they still get compiled as functions for block-less callers
