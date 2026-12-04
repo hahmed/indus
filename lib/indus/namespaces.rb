@@ -24,10 +24,14 @@ module Indus
 
     def run(ast)
       index(ast)
-      visit(ast, [])
+      normalize(ast)
     end
 
+    def normalize(ast) = visit(ast, [])
+
     def header(node) = @headers.fetch(node)
+    def known_at?(name, position) = @entries.key?(name) && @declared_at.fetch(name, 0) <= position
+    def stable_binding?(name) = @writes[name] <= 1 && !@conditional[name]
 
     def lookup_at(node, scopes, position, exclude = nil)
       entries = @entries

@@ -1,5 +1,6 @@
 # Prism AST -> SSA. Locals are a name->value map per program point.
 require_relative "bootstrap_classes"
+require_relative "deprecations"
 module Indus
   # Locals are a name->value map per program point. `while` makes a phi per
   # live local at the header; `if` makes a phi per local that differs at the
@@ -198,7 +199,11 @@ module Indus
       end
       families = BootstrapClasses.new
       @ast = families.expand(@ast)
-      @ast = Namespaces.new.run(@ast)
+      namespaces = Namespaces.new.index(@ast)
+      deprecations = Deprecations.new(namespaces)
+      @ast = deprecations.run(@ast)
+      @deprecation_markers = deprecations.markers
+      @ast = namespaces.normalize(@ast)
       @ast = families.resolve(@ast)
       body = @ast.statements.body
       # A = Class.new(Base) { ... } / A = Module.new { } at the top level: the same as `class A < Base ... end`.
@@ -782,6 +787,10 @@ module Indus
     # compile-time environment: block variables bound to literal symbols by
     # an unrolled `[:a, :b].each do |f| ... end`.
     def class_body_call(k, st, ct, methods)
+      if st.is_a?(Prism::CallNode) && st.name == :deprecate_constant
+        raise "unproven deprecate_constant declaration" unless @deprecation_markers[[k.name, st.location.start_offset]]
+        return
+      end
       # `attribute :email` in a class body, where `def self.attribute(n)` is a class method of this class or an ancestor
       # and every argument is a compile-time value: a class-level macro -- the method's body is unrolled here with its
       # parameters bound to the literals, so define_method / attr_* / instance_variable_get("@#{n}") in it resolve statically
