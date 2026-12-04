@@ -231,7 +231,10 @@ module Indus
           r = reg(i.args[0]); @asm.adr(16, :rt_empty_str); @asm.cmpi(r, 0); @asm.emit(0x9A801000 | (16 << 16) | (r << 5) | d) # csel d, r, x16, ne
         when :rawld then @asm.ldr_off(d, reg(i.args[0]), 0)
         when :rawld8 then @asm.emit(0x38606800 | (reg(i.args[1], 9) << 16) | (reg(i.args[0]) << 5) | d)   # ldrb wd, [s, i]
-        when :rawst8 then @asm.emit(0x38206800 | (reg(i.args[1], 9) << 16) | (reg(i.args[0]) << 5) | reg(i.args[2], 10)) # strb
+        when :rawst8
+          # Materialize independently: x10 is allocated, never a scratch register.
+          base = reg(i.args[0], 8); index = reg(i.args[1], 9); value = reg(i.args[2], 17)
+          @asm.emit(0x38206800 | (index << 16) | (base << 5) | value) # strb
         when :salloc then @asm.mov(0, reg(i.args[0], 0)); @asm.bl(:rt_str_alloc); @asm.mov(d, 0)
         when :sdup then @asm.mov(0, reg(i.args[0], 0)); @asm.ldur(1, 0, -8); @asm.bl(:rt_str_new); @asm.mov(d, 0)
         when :rawld32 then @asm.emit(0xB9400000 | (reg(i.args[0]) << 5) | d)      # ldr wd, [xn]

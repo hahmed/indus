@@ -94,6 +94,51 @@ class NativeResourceTest < Minitest::Test
     assert_equal 0, Indus::Metal.run(unit)
   end
 
+  def test_constant_rooted_owner_survives_collection_and_releases_once
+    unit = Indus.compile(<<~RUBY, native: registry)
+      class NativeOwner
+        def initialize
+          __native_call(:reset, 0)
+          @pointer = __native_call(:alloc, 64)
+          raise "allocation" if @pointer == 0
+          __st8(@pointer, 0, 123)
+        end
+
+        def value
+          __ld8(@pointer, 0)
+        end
+
+        def close
+          if @pointer != 0
+            __native_call(:release, @pointer)
+            @pointer = 0
+          end
+        end
+      end
+
+      module RetainedNative
+        DEFAULT_OWNER = NativeOwner.new
+      end
+
+      begin
+        30.times do
+          garbage = []
+          1000.times { |i| garbage << ("pressure-" + i.to_s) }
+          GC.start
+          raise "native field changed" unless RetainedNative::DEFAULT_OWNER.value == 123
+          raise "premature release" unless __native_call(:live) == 1
+        end
+      ensure
+        RetainedNative::DEFAULT_OWNER.close
+        RetainedNative::DEFAULT_OWNER.close
+      end
+      raise "leaked allocation" unless __native_call(:live) == 0
+      raise "double release" unless __native_call(:invalid_frees) == 0
+      0
+    RUBY
+    assert_equal 0, Indus::Metal.run(unit)
+  end
+
   def test_unused_calls_remain_effectful_and_raw_word_edges_survive
     unit = Indus.compile(<<~RUBY, native: registry)
       __native_call(:reset, 0)
