@@ -119,8 +119,20 @@ module Indus
       case node
       when Prism::StringNode then node.unescaped
       when Prism::SymbolNode then node.unescaped.to_sym
+      when Prism::InterpolatedStringNode
+        node.parts.map do |part|
+          if part.is_a?(Prism::StringNode)
+            part.unescaped
+          elsif part.is_a?(Prism::EmbeddedStatementsNode) && part.statements&.body&.size == 1
+            value = literal(part.statements.body.first)
+            raise "class-family interpolation needs literal Strings" unless value.is_a?(String)
+            value
+          else
+            raise "class-family interpolation needs one literal String expression"
+          end
+        end.join
       when Prism::CallNode
-        if node.name == :tr && node.arguments&.arguments&.size == 2
+        if node.name == :tr && node.arguments&.arguments&.size == 2 && !node.block
           receiver = literal(node.receiver)
           arguments = node.arguments.arguments.map { literal(_1) }
           unless receiver.is_a?(String) && arguments.all? { _1.is_a?(String) }

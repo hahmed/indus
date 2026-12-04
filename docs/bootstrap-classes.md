@@ -32,6 +32,13 @@ call that local's `class_eval` with literal `define_method` blocks; register the
 class. These singleton methods become ordinary class methods. The Cipher-style
 rest-argument constructor and nested inject block are covered separately.
 
+Registration names can interpolate proven String fragments, as in
+`const_set("AES#{keylen}", klass)` for a literal `%w[128 192 256]` table.
+Each embedded part must be one supported literal String expression after loop
+binding substitution. Symbols, numbers, effectful calls, statement sequences,
+and block arguments to compile-time String#tr refuse; arbitrary Ruby coercion
+or evaluation is not performed by the compiler.
+
 This representation follows the finite-bootstrap elaboration approach described
 in Spinel's `src/analyze_ct.c`; no Spinel implementation code is copied. The local
 Spinel binary refused the top-level reduced const_set case, so it is not used as
