@@ -1116,7 +1116,7 @@ module Indus
       end
       before = @locals.dup
       tp = emit(:try_push, [hb])
-      bv = stmts.map { expr(_1) }.last || const(0)
+      bv = block_given? ? yield : (stmts.map { expr(_1) }.last || const(0))
       emit(:try_pop, [tp])
       ensure_body.each { expr(_1) }
       bend, blocals = @cur, @locals; emit(:br, [mb]) unless @cur.term
@@ -1290,14 +1290,29 @@ module Indus
         @locals[:self] = emit(:fld_get, [@locals[:self], klass.ivar(:@__self)])
         @klass = klass.outer
       end
-      if f.name == :main && @mod_ivars # `module M; @x = 1; end` runs before the program
-        @mod_ivars.each { |owner, w| @owner = owner; expr(w); @owner = nil }
-      end
       if stmts.first.is_a?(Array) && stmts.first[0] == :struct_set # a Struct's initialize
         stmts.each { |(_, fld)| emit(:fld_set, [@locals[:self], klass.ivar(:"@#{fld}"), @locals.fetch(fld)]) }
         emit(:ret, [@locals[:self]])
         return
       end
+      body = lambda do
+        if f.name == :main && @mod_ivars
+          @mod_ivars.each { |owner, w| @owner = owner; expr(w); @owner = nil }
+        end
+        lower_statements(stmts)
+      end
+      roots = f.name == :main ? (native_registry&.roots || []) : []
+      roots.each { |root| emit(:gset, [root.slot, const(0)]) }
+      last = if roots.empty?
+        body.call
+      else
+        begin_expr(nil, stmts: [], rescues: [], ensure_body: roots.reverse.map { native_root_cleanup(_1) }, &body)
+      end
+      last = const(0) if f.name == :main # the program's last expression is not a value anyone reads
+      emit(:ret, [last || const(0)]) unless @cur.term
+    end
+
+    def lower_statements(stmts)
       last = nil
       stmts.each do |st|
         if st.is_a?(Array) && st[0] == :method_added # A.method_added(:m) for each def, if the class (or an ancestor) defines the hook
@@ -1330,8 +1345,24 @@ module Indus
         @stmt_node = st # the statement being lowered: a call whose value is unused may be rewritten more freely
         last = expr(st)
       end
-      last = const(0) if f.name == :main # the program's last expression is not a value anyone reads
-      emit(:ret, [last || const(0)]) unless @cur.term
+      last
+    end
+
+    def native_root_read(root)
+      Prism.parse("$root").value.statements.body.first.copy(name: root.slot)
+    end
+
+    def native_root_condition(root)
+      node = Prism.parse("$root != 0").value.statements.body.first
+      node.copy(receiver: native_root_read(root))
+    end
+
+    def native_root_cleanup(root)
+      call = Prism.parse("__native_call(#{root.release_key.inspect}, $root)").value.statements.body.first
+      call = call.copy(arguments: call.arguments.copy(arguments: [call.arguments.arguments.first, native_root_read(root)]))
+      clear = Prism.parse("$root = 0").value.statements.body.first.copy(name: root.slot)
+      branch = Prism.parse("if true; nil; end").value.statements.body.first
+      branch.copy(predicate: native_root_condition(root), statements: branch.statements.copy(body: [call, clear]))
     end
 
     # a local's key: a block parameter (innermost block first), an inlined
@@ -1718,6 +1749,9 @@ module Indus
         emit(:br, [@loop[:exit]])
         @cur = @f.new_block(:dead); const(0)
       when Prism::ReturnNode
+        if @f.name == :main && !@ret_exit && native_registry&.roots&.any?
+          raise "native root cleanup does not support an early main return"
+        end
         v = n.arguments ? expr(jump_value(n.arguments.arguments)) : nil_const # a bare return: nil
         if @ret_exit # returning from an inlined callee: jump to its exit with the value
           @ret_exit[:arms] << [@cur, @locals.dup, v]
@@ -2313,7 +2347,7 @@ module Indus
       if n.receiver.nil? && n.name.to_s.start_with?("__") && !@funcs[n.name] && !(@klass && @klass.find_method(n.name))
         return (r = emit(:shl, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shl_raw
         return (r = emit(:shr, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shr_raw
-        raise "native calls reject blocks" if n.name == :__native_call && n.block
+        raise "native calls reject blocks" if %i[__native_call __native_root_allocate].include?(n.name) && n.block
         return intrinsic(n.name, args) # the GC prelude's raw memory access
       end
       if n.name == :-@ && args.empty? # unary minus: 0 - x
@@ -3098,6 +3132,17 @@ module Indus
       when :__hkey_p then emit(:hkey, [expr(args[0]), expr(args[1])])
       when :__hset_raw then emit(:hset_raw, [expr(args[0]), expr(args[1]), expr(args[2])]) # store into a hash in its own representation (tagged key/value unboxed), no widening
       # the five file primitives, libc in-process (a standalone binary needs the syscalls; refused until then)
+      when :__native_root_allocate
+        raise "native roots require an explicit registry" unless native_registry
+        raise "native roots need a literal binding Symbol" unless args.first.is_a?(Prism::SymbolNode)
+        root = native_registry.fetch_root(args.first.unescaped.to_sym)
+        raise "native root arity mismatch" unless args.size - 1 == root.allocator.arguments.size
+        values = args.drop(1).map { expr(_1) }
+        guard = Prism.parse('raise "native root already allocated" if true').value.statements.body.first
+        expr(guard.copy(predicate: native_root_condition(root)))
+        pointer = emit(:native_call, [root.allocator, *values])
+        emit(:gset, [root.slot, pointer])
+        pointer
       when :__native_call
         raise "native calls require an explicit registry" unless native_registry
         raise "native calls reject blocks and need a literal binding Symbol" if !args.first.is_a?(Prism::SymbolNode)
@@ -3111,7 +3156,11 @@ module Indus
       when :__sys_mprotect then emit(:sys, [:mprotect, *args.map { expr(_1) }])
       when :__sys_close then emit(:sys, [:close, expr(args[0])])
       when :__sys_unlink then emit(:sys, [:unlink, expr(args[0])])
-      when :__sys_exit then emit(:sys, [:exit, expr(args[0])])
+      when :__sys_exit
+        if @f.name != :__uncaught && native_registry&.roots&.any?
+          raise "native root cleanup does not support direct process exit"
+        end
+        emit(:sys, [:exit, expr(args[0])])
       when :__salloc then emit(:salloc, [expr(args[0])])                    # a fresh string of n bytes, contents undefined
       when :__st then (a = expr(args[0]); v = expr(args[1]); emit(:rawst, [a, v]); v)
       when :__context_from_closure, :__context_from_closure_value, :__fiber_context_from_closure

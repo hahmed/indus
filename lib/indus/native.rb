@@ -50,8 +50,11 @@ module Indus
       end
     end
 
+    Root = Struct.new(:key, :allocator, :release_key, :slot, keyword_init: true)
+
     class Registry
       def initialize
+        @roots = {}
         @bindings = {}
         @sealed = false
       end
@@ -69,11 +72,29 @@ module Indus
         @bindings.fetch(key) { raise Error, "unregistered native binding #{key.inspect}" }
       end
 
+      def root(key, allocate:, release:)
+        raise Error, "native registry is sealed" if @sealed
+        raise Error, "native root key must be an identifier Symbol" unless key.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(key.to_s)
+        raise Error, "duplicate native root #{key}" if @roots.key?(key)
+        allocator, destructor = fetch(allocate), fetch(release)
+        unless allocator.result == :pointer && destructor.arguments == [:pointer] && destructor.result == :void
+          raise Error, "native root needs pointer allocator and void(pointer) release"
+        end
+        unless allocator.library.equal?(destructor.library)
+          raise Error, "native root allocator and release must share their owned library"
+        end
+        @roots[key] = Root.new(key: key, allocator: allocator, release_key: release, slot: :"__native_root_#{key}").freeze
+      end
+
+      def roots = @roots.values
+      def fetch_root(key) = @roots.fetch(key) { raise Error, "unregistered native root #{key.inspect}" }
+
       # Each signature retains its Library, which retains the actual dlopen handle.
       # No close API: a unit must never outlive its function addresses.
       def seal
         @sealed = true
         @bindings.freeze
+        @roots.freeze
         freeze
       end
     end

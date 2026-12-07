@@ -64,5 +64,7 @@ This does not establish complete dynamic class-body execution compatibility.
 
 The immediate finding is that the existing field representation and collector
 can retain a native-backed root. A native allocation ledger or new GC mechanism
-has not yet earned its complexity. Next work must connect actual wrapper class
-initialization and unit-level failure cleanup without changing the application.
+has not earned its complexity. The opt-in [run-owned root protocol](native-run-roots.md)
+now supplies a generated cleanup boundary around initialization and execution.
+Connecting actual wrapper class initialization remains separate work; the
+application is unchanged.

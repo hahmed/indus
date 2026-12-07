@@ -195,6 +195,27 @@ class NativeResourceTest < Minitest::Test
     end
   end
 
+  def test_run_root_is_released_after_normal_return
+    bindings = registry
+    bindings.root(:buffer, allocate: :alloc, release: :release)
+    unit = Indus.compile(<<~RUBY, native: bindings)
+      __native_call(:reset, 0)
+      pointer = __native_root_allocate(:buffer, 64)
+      raise "allocation" if pointer == 0
+      __st8(pointer, 0, 123)
+      GC.start
+      raise "native contents" unless __ld8(pointer, 0) == 123
+      0
+    RUBY
+    2.times do
+      assert_equal 0, Indus::Metal.run(unit)
+      live = Fiddle::Function.new(@library.symbol("indus_live"), [], Fiddle::TYPE_INT)
+      invalid = Fiddle::Function.new(@library.symbol("indus_invalid_frees"), [], Fiddle::TYPE_INT)
+      assert_equal 0, live.call
+      assert_equal 0, invalid.call
+    end
+  end
+
   def test_unused_calls_remain_effectful_and_raw_word_edges_survive
     unit = Indus.compile(<<~RUBY, native: registry)
       __native_call(:reset, 0)
