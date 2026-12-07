@@ -64,8 +64,10 @@ address crosses a native call.
 
 This is a libcrypto state/ownership proof, not OpenSSL::Digest compatibility or
 execution of the unchanged Digest Ruby wrapper. DigestStateProof is explicitly
-a proof class, not an OpenSSL replacement. Its fields are ordinary visible
-fields; that is one reason it must not masquerade as the native Ruby class.
+a proof class, not an OpenSSL replacement. Its context and descriptor now use
+explicit internal native-word slots (see native-word-slots.md). A separate Ruby
+@context String is reflected normally without changing either native word.
+Hidden storage alone does not make the proof a compatible native Ruby class.
 
 The proof deliberately uses fixed run-owned contexts. It does not establish
 unbounded per-object allocation/finalization, request-scoped reuse, or lifecycle
@@ -73,7 +75,7 @@ correctness for escaped Digest instances. Existing run roots cannot simply be
 used for arbitrary Digest.new calls: a second live allocation for a root refuses.
 
 Before exposing the real class surface, the bridge must preserve class identity
-and ancestry, distinguish internal native slots from Ruby-visible ivars, provide
+and ancestry, preserve internal-slot privacy throughout the actual adapter, provide
 real method bodies or explicit refusals, and choose a proven lifetime for each
 native allocation. Root-owned defaults and scoped or escaping instances are
 separate cases. No new collector/ledger has been implemented by this proof.

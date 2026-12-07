@@ -123,6 +123,7 @@ module Indus
       @ivars ||= Hash.new { |h, k| h[k] = {} } # class name -> ivar index -> type
       classes.each_value { |k| (k.nullable_ivars || []).each { |iv| ix = k.ivars.index(iv); @ivars[k.name][ix] = join(@ivars[k.name][ix], :nil) if ix } } # @x ||= v: nil until then
       classes.each_value { |k| (k.dyn_ivars || []).each { |iv| ix = k.ivars.index(iv); @ivars[k.name][ix] = :dyn if ix } } # spare slots: dyn by decree
+      classes.each_value { |k| k.native_words.each_value { |ix| @ivars[k.name][ix] = :int } }
       @consts ||= {}
       @funcs_live = funcs
       funcs.each { |f| next if f.ptypes; f.ptypes = Array.new(f.params.size); f.rtype = nil; f.ptypes[0] = self_type(f.cls) if f.cls }
@@ -208,6 +209,12 @@ module Indus
                 swap_operand(i, v, cp); changed = true
               end
               changed = true if dest == :strbuf && of(f, v) == :str && make_cell(f, v, i)
+            end
+            if @settled && i.op == :fld_set
+              owners = classes_of(of(f, i.args[0])) || []
+              if owners.any? { |owner| @classes[owner].native_words.value?(i.args[1]) } && of(f, i.args[2]) != :int
+                raise "native word stores require an unboxed Integer"
+              end
             end
             if @settled && i.op == :native_call
               i.args.drop(1).each do |operand|
@@ -797,7 +804,9 @@ module Indus
             when :fld_set
               o, ix, v = i.args; k = of(f, o)
               k = k[1][0] if poly?(k) # self as a set {class, descendants}: the field is recorded on the class whose method writes it (ivar_type joins the hierarchy)
-              set.(@ivars[k][ix], of(f, v)) { @ivars[k][ix] = _1 } if k
+              if k && !@classes[k]&.native_words&.value?(ix)
+                set.(@ivars[k][ix], of(f, v)) { @ivars[k][ix] = _1 }
+              end
               # a cell stored into a field: what the field's other writers put in it comes back to the cell (shared growth)
               if k && (vt = of(f, v)) && cell?(vt) && (it = @ivars[k][ix]) && cell?(it) && join(vt, it) != vt
                 nt = join(vt, it); v.op == :param ? f.ptypes[f.params.index(v)] = nt : v.ty = nt; changed = true

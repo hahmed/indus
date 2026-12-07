@@ -26,6 +26,7 @@ registry.root(:algorithm, allocate: :fetch, release: :release_md)
 registry.root(:missing_algorithm, allocate: :fetch, release: :release_md)
 registry.root(:state, allocate: :context, release: :release_context)
 registry.root(:snapshot, allocate: :context, release: :release_context)
+registry.words(:DigestStateProof, :context, :algorithm)
 
 source = <<~'RUBY'
   def copy_bytes(address, bytes)
@@ -45,21 +46,25 @@ source = <<~'RUBY'
 
   class DigestStateProof
     def initialize(context, algorithm)
-      @context = context
-      @algorithm = algorithm
+      __native_word_set(:context, context)
+      __native_word_set(:algorithm, algorithm)
       reset
     end
 
     def reset
-      raise "digest initialization failed" unless __native_call(:initialize, @context, @algorithm, 0) == 1
+      raise "digest initialization failed" unless __native_call(:initialize, __native_word_get(:context), __native_word_get(:algorithm), 0) == 1
     end
 
     def update(address, length)
-      raise "digest update failed" unless __native_call(:update, @context, address, length) == 1
+      raise "digest update failed" unless __native_call(:update, __native_word_get(:context), address, length) == 1
+    end
+
+    def ruby_write(name, value)
+      instance_variable_set(name, value)
     end
 
     def snapshot_into(copy, output, length)
-      raise "digest copy failed" unless __native_call(:copy, copy, @context) == 1
+      raise "digest copy failed" unless __native_call(:copy, copy, __native_word_get(:context)) == 1
       raise "digest finalization failed" unless __native_call(:finish, copy, output, length) == 1
     end
   end
@@ -82,6 +87,9 @@ source = <<~'RUBY'
   copy = __native_root_allocate(:snapshot)
   raise "context allocation failed" if state == 0 || copy == 0
   digest = DigestStateProof.new(state, algorithm)
+  raise "native state visible" unless digest.instance_variables.empty?
+  digest.ruby_write(:@context, "ordinary Ruby value")
+  raise "Ruby ivar hidden" unless digest.instance_variables == [:@context]
   digest.update(buffer + 16, 1)
   GC.start
   digest.update(buffer + 17, 2)

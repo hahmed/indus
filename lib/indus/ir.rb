@@ -57,7 +57,16 @@ module Indus
     attr_accessor :removed # methods removed by remove_method / undef_method: not found, even in ancestors (undef)
     attr_accessor :arity_info # a closure's parameter shape: { required:, optional: } (for Proc#arity)
     attr_accessor :method_of # a Method object: [owner class name or nil, method name, arity] -- a closure with introspection
-    attr_reader :spare_base, :spare_ivars
+    attr_reader :spare_base, :spare_ivars, :native_words
+
+    def add_native_words(names)
+      names.each do |name|
+        raise "duplicate inherited native word #{name}" if @native_words.key?(name)
+        @native_words[name] = ivar(:"<native:#{name}>")
+      end
+    end
+
+    def ruby_ivars = @ivars - @spare_ivars - @native_words.values.map { @ivars[_1] }
     SPARES = 4
     # a run-time class_eval may add ivars: reserve dyn-typed spare slots (zero = nil) that the resident compiler names later
     def reserve_spares
@@ -83,6 +92,7 @@ module Indus
       @name, @methods, @readers, @writers = name, {}, {}, {}
       @superclass = superclass
       @ivars = superclass ? superclass.ivars.dup : [] # parent's fields first, same offsets
+      @native_words = superclass ? superclass.native_words.dup : {}
       @spare_ivars = superclass ? superclass.spare_ivars.dup : []
       @spare_base = superclass&.spare_base
       @dyn_ivars = superclass&.dyn_ivars&.dup
@@ -90,6 +100,7 @@ module Indus
     def ivar(n) = (@ivars << n unless @ivars.include?(n); @ivars.index(n))
     def share_ivars(other) # the same arrays: a field named on either shows on both
       @ivars, @spare_ivars, @spare_base, @dyn_ivars = other.ivars, other.spare_ivars, other.spare_base, other.dyn_ivars
+      @native_words = other.native_words
     end
     # a class that ever meets another in a poly slot carries its id in word 0
     def base = tagged ? 8 : 0

@@ -54,6 +54,7 @@ module Indus
 
     class Registry
       def initialize
+        @word_layouts = {}
         @roots = {}
         @bindings = {}
         @sealed = false
@@ -86,6 +87,21 @@ module Indus
         @roots[key] = Root.new(key: key, allocator: allocator, release_key: release, slot: :"__native_root_#{key}").freeze
       end
 
+      def word_layouts = @word_layouts.dup.freeze
+
+      # Unsafe native words, not Ruby values or owned allocations.
+      def words(class_name, *names)
+        raise Error, "native registry is sealed" if @sealed
+        unless class_name.is_a?(Symbol) && /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(class_name.to_s)
+          raise Error, "native words require a literal class identity"
+        end
+        unless names.any? && names.uniq == names && names.all? { _1.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(_1.to_s) }
+          raise Error, "native words require unique identifier Symbols"
+        end
+        raise Error, "duplicate native word layout #{class_name}" if @word_layouts.key?(class_name)
+        @word_layouts[class_name] = names.freeze
+      end
+
       def roots = @roots.values
       def fetch_root(key) = @roots.fetch(key) { raise Error, "unregistered native root #{key.inspect}" }
 
@@ -93,6 +109,7 @@ module Indus
       # No close API: a unit must never outlive its function addresses.
       def seal
         @sealed = true
+        @word_layouts.freeze
         @bindings.freeze
         @roots.freeze
         freeze

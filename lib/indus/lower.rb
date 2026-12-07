@@ -614,6 +614,7 @@ module Indus
         sup = c.superclass && @classes.fetch(c.superclass.name) { raise "superclass #{c.superclass.name} must be defined first" }
         k = @classes[c.constant_path.name] = Klass.new(c.constant_path.name, sup)
         k.id = @classes.size
+        k.add_native_words(native_registry&.word_layouts&.fetch(k.name, []) || [])
         # every @ivar this class body writes, registered now: a subclass declared below copies
         # the parent's layout at declaration, before the parent's methods are lowered
         has = ->(cn) { kk = k; (return true if @class_const_owners[cn].include?(kk.name); kk = kk.superclass) while kk; false }
@@ -634,6 +635,12 @@ module Indus
       # a class reflecting on its ivars with a name computed at run time (instance_variable_get(iv), instance_variable_set("@#{k}", v)):
       # every field is dyn-typed and the class gets a run-time name table (symbol id -> field index). Its fields: the ones its
       # bodies name, every keyword key in the program (the `**attrs` idiom), and four spare slots for anything else.
+      (native_registry&.word_layouts || {}).each do |name, words|
+        klass = @classes[name]
+        unless klass && words.all? { klass.native_words.key?(_1) }
+          raise "native word layout requires a declared class #{name}"
+        end
+      end
       kw_keys = all_kwarg_keys(@ast)
       cdefs.each do |c|
         k = @classes[c.constant_path.name]
@@ -641,7 +648,7 @@ module Indus
         k.reflective = true
         kw_keys.each { |key| k.ivar(:"@#{key}") }
         k.reserve_spares
-        k.dyn_ivars = k.ivars.dup
+        k.dyn_ivars = k.ivars.reject.with_index { |_, ix| k.native_words.value?(ix) }
       end
       # nested defs (inside methods, conditionals, blocks, class_eval blocks): versions behind the method's slot
       @nested_defs.each do |owner, d|
@@ -2073,6 +2080,10 @@ module Indus
     end
 
     def call(n)
+      if %i[__native_word_get __native_word_set].include?(n.name) && n.receiver
+        raise "native words require the current instance" unless n.receiver.is_a?(Prism::SelfNode)
+        n = n.copy(receiver: nil)
+      end
       if n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :Fiber && n.name == :yield && (n.arguments&.arguments || []).size > 1
         raise "Fiber.yield accepts at most one value"
       end
@@ -2349,7 +2360,7 @@ module Indus
       if n.receiver.nil? && n.name.to_s.start_with?("__") && !@funcs[n.name] && !(@klass && @klass.find_method(n.name))
         return (r = emit(:shl, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shl_raw
         return (r = emit(:shr, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shr_raw
-        raise "native calls reject blocks" if %i[__native_call __native_root_allocate].include?(n.name) && n.block
+        raise "native calls reject blocks" if %i[__native_call __native_root_allocate __native_word_get __native_word_set].include?(n.name) && n.block
         return intrinsic(n.name, args) # the GC prelude's raw memory access
       end
       if n.name == :-@ && args.empty? # unary minus: 0 - x
@@ -2745,7 +2756,7 @@ module Indus
           end
           return @locals.delete(outv)
         end
-        if n.name == :instance_variables then pack_values((k.ivars - k.spare_ivars).map { |iv| c = const(sym_id(iv.to_s)); c.ty = :sym; c })
+        if n.name == :instance_variables then pack_values(k.ruby_ivars.map { |iv| c = const(sym_id(iv.to_s)); c.ty = :sym; c })
         else
           literal = begin ct_symbol(args[0], @ct || {}) rescue nil end
           literal = nil if k.reflective && literal && !k.ivars.include?(:"@#{literal.to_s.delete_prefix("@")}") # a reflective class: an unknown literal name goes through the table (a spare slot), never a new field
@@ -3134,6 +3145,22 @@ module Indus
       when :__hkey_p then emit(:hkey, [expr(args[0]), expr(args[1])])
       when :__hset_raw then emit(:hset_raw, [expr(args[0]), expr(args[1]), expr(args[2])]) # store into a hash in its own representation (tagged key/value unboxed), no widening
       # the five file primitives, libc in-process (a standalone binary needs the syscalls; refused until then)
+      when :__native_word_get, :__native_word_set
+        raise "native words require an explicit registry" unless native_registry
+        raise "native words require an instance method" unless @klass && @f.cls == @klass
+        arity = name == :__native_word_get ? 1 : 2
+        unless args.size == arity && args.first.is_a?(Prism::SymbolNode)
+          raise "native words require a literal slot Symbol and exact arity"
+        end
+        key = args.first.unescaped.to_sym
+        index = @klass.native_words.fetch(key) { raise "unregistered native word #{key}" }
+        if name == :__native_word_get
+          emit(:fld_get, [me_val, index])
+        else
+          value = expr(args[1])
+          emit(:fld_set, [me_val, index, value])
+          value
+        end
       when :__native_root_allocate
         raise "native roots require an explicit registry" unless native_registry
         raise "native roots need a literal binding Symbol" unless args.first.is_a?(Prism::SymbolNode)
@@ -4490,7 +4517,7 @@ module Indus
       @syms.each { |name, id| arr = emit(:aset, [arr, const(id), emit(:sconst, [name.to_s])]) }
       emit(:gset, [:SYMBOL_NAMES, arr])
       (@reflective_tabs || {}).each_key do |cn| # a reflective class's ivar table: [sym_id, index, ...]
-        k = @classes[cn]; statics = k.ivars.each_with_index.reject { |(iv, _)| k.spare_ivars.include?(iv) }
+        k = @classes[cn]; statics = k.ivars.each_with_index.select { |(iv, _)| k.ruby_ivars.include?(iv) }
         pairs = [statics.size, 0] + statics.flat_map { |iv, ix| [sym_id(iv.to_s), ix] } # header [static pairs, spares used], the pairs, room for the spares
         pairs += [0] * (2 * Klass::SPARES)
         t = emit(:anew, [const(pairs.size), const(0)])
