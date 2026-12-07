@@ -57,17 +57,24 @@ module Indus
     attr_accessor :removed # methods removed by remove_method / undef_method: not found, even in ancestors (undef)
     attr_accessor :arity_info # a closure's parameter shape: { required:, optional: } (for Proc#arity)
     attr_accessor :method_of # a Method object: [owner class name or nil, method name, arity] -- a closure with introspection
+    attr_reader :spare_base, :spare_ivars
     SPARES = 4
     # a run-time class_eval may add ivars: reserve dyn-typed spare slots (zero = nil) that the resident compiler names later
     def reserve_spares
       return if @spare_base
       @spare_base = @ivars.size
-      SPARES.times { |i| ivar(:"@__spare#{i}"); (@dyn_ivars ||= []) << :"@__spare#{i}" }
+      SPARES.times do |i|
+        name = :"<spare:#{i}>" # not a Ruby instance-variable name
+        ivar(name)
+        @spare_ivars << name
+        (@dyn_ivars ||= []) << name
+      end
     end
     # the resident compiler names a new ivar: it takes the next spare slot
     def claim_spare(name)
-      ix = @ivars.index { _1.to_s.start_with?("@__spare") } or raise "#{@name} has no room for a new ivar #{name} (#{SPARES} spare slots per class_eval'd class)"
-      @dyn_ivars[@dyn_ivars.index(@ivars[ix])] = name; @ivars[ix] = name
+      spare = @spare_ivars.shift or raise "#{@name} has no room for a new ivar #{name} (#{SPARES} spare slots per class_eval'd class)"
+      ix = @ivars.index(spare)
+      @dyn_ivars[@dyn_ivars.index(spare)] = name; @ivars[ix] = name
       ix
     end
     attr_accessor :hidden # method name -> true when private/protected (respond_to? is false; calls still resolve)
@@ -76,9 +83,14 @@ module Indus
       @name, @methods, @readers, @writers = name, {}, {}, {}
       @superclass = superclass
       @ivars = superclass ? superclass.ivars.dup : [] # parent's fields first, same offsets
+      @spare_ivars = superclass ? superclass.spare_ivars.dup : []
+      @spare_base = superclass&.spare_base
+      @dyn_ivars = superclass&.dyn_ivars&.dup
     end
     def ivar(n) = (@ivars << n unless @ivars.include?(n); @ivars.index(n))
-    def share_ivars(other) = (@ivars = other.ivars) # the same array: a field named on either shows on both
+    def share_ivars(other) # the same arrays: a field named on either shows on both
+      @ivars, @spare_ivars, @spare_base, @dyn_ivars = other.ivars, other.spare_ivars, other.spare_base, other.dyn_ivars
+    end
     # a class that ever meets another in a poly slot carries its id in word 0
     def base = tagged ? 8 : 0
     def size = @ivars.size * 8 + base

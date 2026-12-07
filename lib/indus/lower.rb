@@ -2745,7 +2745,7 @@ module Indus
           end
           return @locals.delete(outv)
         end
-        if n.name == :instance_variables then pack_values(k.ivars.reject { _1.to_s.start_with?("@__") }.map { |iv| c = const(sym_id(iv.to_s)); c.ty = :sym; c })
+        if n.name == :instance_variables then pack_values((k.ivars - k.spare_ivars).map { |iv| c = const(sym_id(iv.to_s)); c.ty = :sym; c })
         else
           literal = begin ct_symbol(args[0], @ct || {}) rescue nil end
           literal = nil if k.reflective && literal && !k.ivars.include?(:"@#{literal.to_s.delete_prefix("@")}") # a reflective class: an unknown literal name goes through the table (a spare slot), never a new field
@@ -2760,7 +2760,7 @@ module Indus
             @cur = bad # a name the class has not seen: get -> nil, defined? -> false, set -> the next spare slot
             badv = case n.name
                    when :instance_variable_set
-                     spare_base = k.ivars.index { _1.to_s.start_with?("@__spare") }
+                     spare_base = k.spare_base
                      six = emit(:call, [demand(:__ivtab_claim), tab, nv, const(spare_base), const(Klass::SPARES)])
                      v0 = expr(args[1]); emit(:fld_set_i, [rv, six, v0]); v0
                    when :instance_variable_get then nil_const
@@ -4490,7 +4490,7 @@ module Indus
       @syms.each { |name, id| arr = emit(:aset, [arr, const(id), emit(:sconst, [name.to_s])]) }
       emit(:gset, [:SYMBOL_NAMES, arr])
       (@reflective_tabs || {}).each_key do |cn| # a reflective class's ivar table: [sym_id, index, ...]
-        k = @classes[cn]; statics = k.ivars.each_with_index.reject { |(iv, _)| iv.to_s.start_with?("@__spare") }
+        k = @classes[cn]; statics = k.ivars.each_with_index.reject { |(iv, _)| k.spare_ivars.include?(iv) }
         pairs = [statics.size, 0] + statics.flat_map { |iv, ix| [sym_id(iv.to_s), ix] } # header [static pairs, spares used], the pairs, room for the spares
         pairs += [0] * (2 * Klass::SPARES)
         t = emit(:anew, [const(pairs.size), const(0)])
