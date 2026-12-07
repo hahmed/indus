@@ -385,13 +385,15 @@ module Indus
       # `include M` where M's `def self.included(base)` is `base.extend(CM)` (the Concern idiom): the including class also
       # extends CM -- rewritten into its body as `extend CM` before the extend pass below
       concern_extends = {}
-      mods.each do |m|
-        hook = (m.body&.body || []).find { |d| d.is_a?(Prism::DefNode) && d.receiver.is_a?(Prism::SelfNode) && d.name == :included }
-        next unless hook && (bp = hook.parameters&.requireds&.first)
-        ext = (hook.body&.body || []).filter_map { |s| s.is_a?(Prism::CallNode) && s.name == :extend && s.receiver.is_a?(Prism::LocalVariableReadNode) && s.receiver.name == bp.name && s.arguments&.arguments&.size == 1 && s.arguments.arguments[0].is_a?(Prism::ConstantReadNode) ? s.arguments.arguments[0] : nil }
-        concern_extends[m.constant_path.name] = ext unless ext.empty?
-        (@structural_hooks ||= []) << hook if !ext.empty? && (hook.body.body.size == ext.size) # every statement applied structurally: the hook is not a function
+      mods.group_by { |m| m.constant_path.name }.each do |name, declarations|
+        hooks = declarations.flat_map { |m| (m.body&.body || []).select { |d| d.is_a?(Prism::DefNode) && d.receiver.is_a?(Prism::SelfNode) && d.name == :included } }
+        next if hooks.empty?
+        raise "multiple inclusion hooks unsupported" if hooks.size > 1
+        next unless (ext = ModuleHooks.extensions(hooks.first))
+        concern_extends[name] = ext
+        (@structural_hooks ||= []) << hooks.first # every statement is applied structurally
       end
+      deprecations.validate_inclusion_clients(cdefs, concern_extends)
       unless concern_extends.empty?
         cdefs = cdefs.map do |c|
           adds = (c.body&.body || []).flat_map { |st| st.is_a?(Prism::CallNode) && st.name == :include && st.receiver.nil? && st.arguments ? st.arguments.arguments.flat_map { |a| a.is_a?(Prism::ConstantReadNode) ? (concern_extends[a.name] || []) : [] } : [] }

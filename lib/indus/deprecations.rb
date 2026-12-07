@@ -1,3 +1,5 @@
+require_relative "module_hooks"
+
 module Indus
   # A declaration is safe to elaborate without runtime warning machinery only
   # when no supported operation can observe the deprecated binding. Keep the
@@ -10,6 +12,8 @@ module Indus
       @names = names
       @markers = {}
       @deprecated = {}
+      @class_declarations = Hash.new(0)
+      @module_declarations = Hash.new { |hash, name| hash[name] = [] }
     end
 
     def run(ast)
@@ -25,6 +29,8 @@ module Indus
       (nodes || []).each do |node|
         next unless node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
         owner, = @names.header(node)
+        @class_declarations[owner] += 1 if node.is_a?(Prism::ClassNode)
+        @module_declarations[owner] << node if node.is_a?(Prism::ModuleNode)
         (node.body&.body || []).each do |statement|
           next unless statement.is_a?(Prism::CallNode) && statement.name == :deprecate_constant
           unless (statement.receiver.nil? || statement.receiver.is_a?(Prism::SelfNode)) && !statement.block && statement.arguments&.arguments&.any?
@@ -53,6 +59,32 @@ module Indus
       return unless name
       if @deprecated.any? { |binding, _| name == binding || name.start_with?(binding + "::") }
         raise "deprecated constant access needs runtime warning support: #{name}"
+      end
+    end
+
+    # Flattened singleton tables cannot yet prove arbitrary extension ancestry.
+    def validate_inclusion_clients(classes, extensions)
+      return if @deprecated.empty?
+      classes.group_by { |node| node.constant_path.name }.each_value do |declarations|
+        statements = declarations.flat_map { |node| node.body&.body || [] }
+        includes = statements.select do |node|
+          node.is_a?(Prism::CallNode) && node.name == :include && node.receiver.nil? &&
+            node.arguments&.arguments&.any? { |arg| arg.is_a?(Prism::ConstantReadNode) && extensions.key?(arg.name) }
+        end
+        next if includes.empty?
+        extra_extension = statements.any? { |node| node.is_a?(Prism::CallNode) && node.name == :extend }
+        unless declarations.size == 1 && @class_declarations[declarations.first.constant_path.name.to_s] == 1 && !declarations.first.superclass && includes.size == 1 &&
+            includes.first.arguments.arguments.size == 1 &&
+            extensions.fetch(includes.first.arguments.arguments.first.name).size == 1 && !extra_extension
+          raise "deprecation with complex inclusion client unsupported"
+        end
+        extension = extensions.fetch(includes.first.arguments.arguments.first.name).first
+        modules = @module_declarations[extension.name.to_s]
+        unless modules.size == 1 && extension.location.start_offset < includes.first.location.start_offset &&
+            modules.first.location.start_offset < includes.first.location.start_offset &&
+            (modules.first.body&.body || []).all? { |node| node.is_a?(Prism::DefNode) && !node.receiver }
+          raise "deprecation needs an earlier closed inclusion module"
+        end
       end
     end
 
@@ -91,7 +123,8 @@ module Indus
         validate(node.body, [owner, *outer])
         return
       end
-      if node.is_a?(Prism::DefNode) && %i[deprecate_constant inherited method_added const_added included extended prepended].include?(node.name)
+      safe_inclusion = ModuleHooks.extensions(node)
+      if node.is_a?(Prism::DefNode) && !safe_inclusion && %i[deprecate_constant inherited method_added const_added included extended prepended include extend append_features extend_object].include?(node.name)
         raise "deprecation with overrides or hooks unsupported"
       end
       if node.is_a?(Prism::AliasMethodNode)
