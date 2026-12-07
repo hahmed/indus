@@ -25,6 +25,24 @@ scratch registers repairs the store. Load encoding is unchanged.
   30 collections. The borrowed pointer is never freed separately. Store cleanup
   executes in generated code through explicit ensure, with an idempotent guard.
 
+## Initialization failures
+
+`test/host/native_resource_test.rb` also injects allocation failure, failure after
+allocation inside a constructor, and failure in the caller after construction.
+The constructor rescues, releases its acquired handle, and reraises the original
+exception. The caller's ensure protects only successful construction. Native
+fixture counters verify zero live allocations and zero invalid releases for all
+three failures and the successful case, including collections during setup.
+
+`ruby experiments/openssl-boundary/constructor_failure.rb /path/to/libcrypto`
+exercises a real failed X509 certificate-file load. The proof captures and drains
+the native error queue before cleanup, calls X509_STORE_free during constructor
+unwinding, preserves the Ruby exception, and checks one release via a compiled
+proof counter. The counter is instrumentation, not a native leak detector.
+
+These are explicit constructor/caller protocols, not an automatic lifetime
+facility. They do not cover arbitrary failures between top-level initializers.
+
 ## Remaining boundary
 
 This is not Ruby OpenSSL compatibility, certificate verification, Rails execution,

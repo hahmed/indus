@@ -139,6 +139,62 @@ class NativeResourceTest < Minitest::Test
     assert_equal 0, Indus::Metal.run(unit)
   end
 
+  def test_constructor_and_caller_failures_release_owned_handles
+    (0..3).each do |failure|
+      unit = Indus.compile(<<~RUBY, native: registry)
+        class FailableNativeOwner
+          def initialize(failure)
+            __native_call(:reset, failure == 1 ? 1 : 0)
+            @pointer = 0
+            begin
+              @pointer = __native_call(:alloc, 64)
+              raise "allocation failed" if @pointer == 0
+              GC.start
+              raise "constructor setup failed" if failure == 2
+            rescue RuntimeError => error
+              close
+              raise error
+            end
+          end
+
+          def close
+            if @pointer != 0
+              __native_call(:release, @pointer)
+              @pointer = 0
+            end
+          end
+        end
+
+        def use_native_owner(failure)
+          owner = FailableNativeOwner.new(failure)
+          begin
+            GC.start
+            raise "caller setup failed" if failure == 3
+          ensure
+            owner.close
+            owner.close
+          end
+        end
+
+        failed = false
+        begin
+          use_native_owner(#{failure})
+        rescue RuntimeError => error
+          failed = true
+          expected = "allocation failed"
+          expected = "constructor setup failed" if #{failure} == 2
+          expected = "caller setup failed" if #{failure} == 3
+          raise "exception changed" unless error.message == expected
+        end
+        raise "wrong failure status" unless failed == #{failure != 0}
+        raise "leaked handle" unless __native_call(:live) == 0
+        raise "invalid release" unless __native_call(:invalid_frees) == 0
+        0
+      RUBY
+      assert_equal 0, Indus::Metal.run(unit), "failure point #{failure}"
+    end
+  end
+
   def test_unused_calls_remain_effectful_and_raw_word_edges_survive
     unit = Indus.compile(<<~RUBY, native: registry)
       __native_call(:reset, 0)
