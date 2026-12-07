@@ -2360,7 +2360,7 @@ module Indus
       if n.receiver.nil? && n.name.to_s.start_with?("__") && !@funcs[n.name] && !(@klass && @klass.find_method(n.name))
         return (r = emit(:shl, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shl_raw
         return (r = emit(:shr, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shr_raw
-        raise "native calls reject blocks" if %i[__native_call __native_root_allocate __native_word_get __native_word_set].include?(n.name) && n.block
+        raise "native calls reject blocks" if %i[__native_call __native_root_allocate __native_word_get __native_word_set __native_callback].include?(n.name) && n.block
         return intrinsic(n.name, args) # the GC prelude's raw memory access
       end
       if n.name == :-@ && args.empty? # unary minus: 0 - x
@@ -3161,6 +3161,13 @@ module Indus
           emit(:fld_set, [me_val, index, value])
           value
         end
+      when :__native_callback
+        raise "native callbacks require an explicit registry" unless native_registry
+        unless args.size == 1 && args.first.is_a?(Prism::SymbolNode)
+          raise "native callbacks require one literal Symbol"
+        end
+        callback = native_registry.fetch_callback(args.first.unescaped.to_sym)
+        emit(:adrlbl, [callback.fetch(:label)])
       when :__native_root_allocate
         raise "native roots require an explicit registry" unless native_registry
         raise "native roots need a literal binding Symbol" unless args.first.is_a?(Prism::SymbolNode)

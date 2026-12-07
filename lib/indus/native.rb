@@ -1,5 +1,5 @@
 # Explicit native bindings for the opt-in in-process compiler boundary.
-# No extension loading, callback trampolines, or process-global symbol lookup.
+# No extension loading, general Ruby callback trampolines, or process-global symbol lookup.
 require "fiddle"
 
 module Indus
@@ -54,6 +54,7 @@ module Indus
 
     class Registry
       def initialize
+        @callbacks = {}
         @word_layouts = {}
         @roots = {}
         @bindings = {}
@@ -87,6 +88,22 @@ module Indus
         @roots[key] = Root.new(key: key, allocator: allocator, release_key: release, slot: :"__native_root_#{key}").freeze
       end
 
+      def callbacks = @callbacks.values
+      def fetch_callback(key) = @callbacks.fetch(key) { raise Error, "unregistered native callback #{key.inspect}" }
+
+      # A closed C-ABI leaf: returns one unchanged argument, never enters Ruby.
+      def passthrough(key, arguments:, result:, argument: 0)
+        raise Error, "native registry is sealed" if @sealed
+        unless key.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(key.to_s) && !@callbacks.key?(key)
+          raise Error, "native callback needs a unique identifier Symbol"
+        end
+        unless arguments.is_a?(Array) && (1..8).cover?(arguments.size) && arguments.all? { Signature::ARGUMENTS.include?(_1) } &&
+            argument.is_a?(Integer) && argument >= 0 && argument < arguments.size && arguments[argument] == result
+          raise Error, "native passthrough needs one to eight fixed words and an exactly matching return argument"
+        end
+        @callbacks[key] = { label: :"__native_callback:#{key}", argument: argument }.freeze
+      end
+
       def word_layouts = @word_layouts.dup.freeze
 
       # Unsafe native words, not Ruby values or owned allocations.
@@ -109,6 +126,7 @@ module Indus
       # No close API: a unit must never outlive its function addresses.
       def seal
         @sealed = true
+        @callbacks.freeze
         @word_layouts.freeze
         @bindings.freeze
         @roots.freeze

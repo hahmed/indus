@@ -160,13 +160,24 @@ module Indus
     asm.os = standalone
     asm.emit_start_linux if standalone == :linux
     funcs.each { Codegen.new(asm, lower.classes, funcs).func(_1) }
+    native&.callbacks&.each do |callback|
+      label = callback.fetch(:label)
+      raise Native::Error, "native callback label collision" if asm.labels.key?(label)
+      asm.label(label)
+      asm.mov(0, callback.fetch(:argument))
+      asm.ret
+    end
     Context.emit_runtime_switch(asm) if funcs.any? { |f| f.all.any? { |i| %i[context_switch context_switch_value].include?(i.op) || (i.op == :adrlbl && i.args[0] == :__context_bootstrap) } }
     asm.emit_runtime_blob
     asm.emit_overflow_trap
     asm.emit_gc_tables if GC.enabled?
     asm.emit_syscalls(standalone || :darwin) # write/mmap entry points exist in-process too
     raise "this program has a seam (class_eval); a standalone binary needs the resident compiler" if standalone && !asm.seams.empty?
-    Unit.new(asm.resolve!, asm, lower, funcs)
+    code = asm.resolve!
+    if native&.callbacks&.any? && code.bytesize > (1 << 20)
+      raise Native::Error, "native callback units currently require code and data within the 1 MiB ADR range"
+    end
+    Unit.new(code, asm, lower, funcs)
   end
 
   def self.ivars_in(node, out = [])
