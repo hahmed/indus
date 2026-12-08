@@ -51,9 +51,11 @@ module Indus
     end
 
     Root = Struct.new(:key, :allocator, :release_key, :slot, keyword_init: true)
+    Feature = Struct.new(:path, :source, keyword_init: true)
 
     class Registry
       def initialize
+        @features = {}
         @callbacks = {}
         @word_layouts = {}
         @roots = {}
@@ -87,6 +89,22 @@ module Indus
         end
         @roots[key] = Root.new(key: key, allocator: allocator, release_key: release, slot: :"__native_root_#{key}").freeze
       end
+
+      # An explicit compiler adapter, never a CRuby extension initializer.
+      def feature(name, path:)
+        raise Error, "native registry is sealed" if @sealed
+        unless name.is_a?(String) && /\A(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.so\z/.match?(name)
+          raise Error, "native feature needs an exact relative .so name"
+        end
+        raise Error, "duplicate native feature #{name}" if @features.key?(name)
+        raise Error, "native feature adapter needs a file path String" unless path.is_a?(String)
+        canonical = File.realpath(path).freeze
+        @features[name.dup.freeze] = Feature.new(path: canonical, source: File.read(canonical).freeze).freeze
+      rescue SystemCallError => error
+        raise Error, "native feature adapter unavailable: #{error.message}"
+      end
+
+      def find_feature(name) = @features[name]
 
       def callbacks = @callbacks.values
       def fetch_callback(key) = @callbacks.fetch(key) { raise Error, "unregistered native callback #{key.inspect}" }
@@ -126,6 +144,7 @@ module Indus
       # No close API: a unit must never outlive its function addresses.
       def seal
         @sealed = true
+        @features.freeze
         @callbacks.freeze
         @word_layouts.freeze
         @bindings.freeze

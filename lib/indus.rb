@@ -59,13 +59,13 @@ module Indus
   end
   class RequireError < StandardError; end
 
-  def self.expand_required_file(path, seen)
-    expand_requires(File.read(path), File.dirname(path), seen, file: path)
+  def self.expand_required_file(path, seen, native: nil, source: nil)
+    expand_requires(source || File.read(path), File.dirname(path), seen, file: path, native: native)
   rescue RequireError => error
     raise RequireError, "#{File.basename(path)} -> #{error.message}"
   end
 
-  def self.expand_requires(src, dir, seen = {}, file: nil)
+  def self.expand_requires(src, dir, seen = {}, file: nil, native: nil)
     parsed = Prism.parse(src)
     raise RequireError, "syntax error: #{parsed.errors.first.message}" unless parsed.success?
     statements = parsed.value.statements.body
@@ -96,7 +96,7 @@ module Indus
     end
     visit.call(parsed.value)
     replacements = calls.map do |node|
-      replacement = expand_require(node.name == :require_relative, node.arguments.arguments.first.unescaped, dir, seen)
+      replacement = expand_require(node.name == :require_relative, node.arguments.arguments.first.unescaped, dir, seen, native: native)
       [node.location, replacement]
     end
     result = src.b
@@ -106,7 +106,12 @@ module Indus
     result.force_encoding(src.encoding)
   end
 
-  def self.expand_require(rel, name, dir, seen)
+  def self.expand_require(rel, name, dir, seen, native: nil)
+    if !rel && (feature = native&.find_feature(name))
+      return "false" if seen[feature.path]
+      seen[feature.path] = true
+      return "\n" + expand_required_file(feature.path, seen, native: native, source: feature.source) + "\ntrue\n"
+    end
     if !rel && !name.start_with?(".", "/")
       return "true" if BUILTIN_LIBS.include?(name)
       path = load_path.map { |d| File.join(d, name.end_with?(".rb") ? name : "#{name}.rb") }.find { File.file?(_1) }
@@ -119,13 +124,13 @@ module Indus
     identity = File.realpath(path)
     return "false" if seen[identity]
     seen[identity] = true
-    "\n" + expand_required_file(path, seen) + "\ntrue\n"
+    "\n" + expand_required_file(path, seen, native: native) + "\ntrue\n"
   end
 
   def self.compile(src, standalone: nil, file: nil, native: nil)
     raise Native::Error, "native calls support only in-process compilation" if native && standalone
     native&.seal
-    src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd, {}, file: file || "main.rb")
+    src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd, {}, file: file || "main.rb", native: native)
     user_src = src
     src = PRELUDE_CORE + "\n" + src          # Float#to_s and friends, in Ruby
     src = PRELUDE_GC + "\n" + src if GC.enabled? # the collector rides along as Ruby
