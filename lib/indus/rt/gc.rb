@@ -355,12 +355,16 @@ def __gc_forward(slot, tid, from, from_end, free, wtop, bitmap, types)
     __st(slot, __ld(slot) + tag)
     return 0
   end
-  if p < from || p >= from_end
+  kind = __ld32(desc0)
+  # Empty containers have their handle exactly at the allocation's end.
+  # Region membership belongs to the header, not that one-past handle.
+  base = kind <= 2 ? p - 16 : p
+  if base < from || base >= from_end
     __st(g + 72, free)
     __st(g + 80, wtop)
     # keeping a region survivor (__gc_keep): the region is the from-space; anything outside it is old
     return 0 if __ld(g + 120) != 0
-    if p >= __ld(g + 32) && p < __ld(g + 40)
+    if base >= __ld(g + 32) && base < __ld(g + 40)
       # a pointer into to-space is either already updated this collection (an
       # in-place object reached twice: a stack object held by two frames) or a
       # stale address in a dead slot. In both cases: leave it, never follow it.
@@ -370,10 +374,7 @@ def __gc_forward(slot, tid, from, from_end, free, wtop, bitmap, types)
     __gc_scan(p, tid, from, from_end, bitmap, types)
     return 0
   end
-  desc = __gc_desc(types, tid)
-  kind = __ld32(desc)
-  # handles of strings/arrays/hashes point 16 bytes past their header
-  base = kind <= 2 ? p - 16 : p
+  desc = desc0
   bit = (base - from) / 16
   word = bitmap + bit / 64 * 8
   mask = 1 << (bit % 64)
@@ -545,7 +546,8 @@ def __gc_reloc(slot, tid, to, free, delta, types)
     desc = __gc_desc(types, tid)
     kind = __ld32(desc)
   end
-  return 0 if p < to || p >= free
+  base = kind <= 2 ? p - 16 : p
+  return 0 if base < to || base >= free
   __st(slot, p + delta + tag)
   if kind == 1
     etid = __ld32(desc + 4)

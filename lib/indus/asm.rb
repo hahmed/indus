@@ -239,8 +239,16 @@ module Indus
     def data(name, bytes) = @data << [name, bytes]
     # globals: 8-byte slots at the start of the heap, addressed off x27
     GBASE = 27
-    def global(name) = (@globals ||= {})[name] ||= @globals.size * 8
+    attr_accessor :globals_capacity
+    def global(name)
+      return globals[name] if globals.key?(name)
+      offset = globals.size * 8
+      raise "runtime global storage exhausted: #{name}" if globals_capacity && offset >= globals_capacity
+      globals[name] = offset
+    end
     def globals = (@globals ||= {})
+    def globals_bytes = globals_capacity || ((globals.size * 8 + 4095) & ~4095)
+    def globals_size_literal = (@globals_size_literal ||= uniq)
 
     # --- the whole "runtime": puts for an Integer, via write(2) --------------
     # x0 = value. Builds decimal + "\n" in a 32-byte stack buffer, calls write.
@@ -280,9 +288,12 @@ module Indus
 
     # linux has no dyld to call main: _start calls main then exit(0)
     # linux mmap(NULL, size, RW, PRIVATE|ANON, -1, 0) -> x0
-    def linux_mmap(size)
+    def linux_mmap(size, include_globals: false)
       emit 0xD2800000             # mov x0, #0
       mov_imm(1, size)
+      if include_globals
+        ldr_lit(16, globals_size_literal); add(1, 1, 16)
+      end
       emit 0xD2800062             # mov x2, #3
       emit 0xD2800443             # mov x3, #0x22
       emit 0x92800004             # mov x4, #-1
@@ -295,11 +306,11 @@ module Indus
       label(:_start)
       if GC.enabled?
         semi = GC.semispace_bytes
-        linux_mmap(semi + 4096); mov(19, 0)                     # heap: globals page + from-space
+        linux_mmap(semi, include_globals: true); mov(19, 0)     # finalized globals region + from-space
         linux_mmap(semi); mov(20, 0)                            # to-space
         linux_mmap(semi / 128 + 4096); mov(21, 0)               # forwarding bitmap
         linux_mmap(1 << 26); mov(22, 0)                         # worklist
-        addi(23, 19, 4096); str_off(23, 19, global(:__gc_from))
+        ldr_lit(16, globals_size_literal); add(23, 19, 16); str_off(23, 19, global(:__gc_from))
         mov_imm(16, semi); add(24, 23, 16); str_off(24, 19, global(:__gc_from_end))
         mov_imm(16, 1 << 20); sub(25, 24, 16); str_off(25, 19, global(:__gc_limit))
         str_off(20, 19, global(:__gc_to))
@@ -308,8 +319,9 @@ module Indus
         str_off(22, 19, global(:__gc_work))
         mov(0, 19)
       else
-        linux_mmap(1 << 28); mov(19, 0)
-        mov_imm(16, 1 << 28); add(16, 19, 16); str_off(16, 19, global(:__gc_from_end)) # rt_alloc's bound
+        linux_mmap(1 << 28, include_globals: true); mov(19, 0)
+        ldr_lit(16, globals_size_literal); add(16, 19, 16)
+        mov_imm(17, 1 << 28); add(16, 16, 17); str_off(16, 19, global(:__gc_from_end)) # rt_alloc's bound
         mov(0, 19)
       end
       bl(:main)
@@ -317,6 +329,10 @@ module Indus
     end
 
     def resolve!
+      # All codegen/runtime global slots now exist. Keep this region separate
+      # from the heap even when a unit needs more than one globals page.
+      self.globals_capacity ||= globals_bytes
+      data(@globals_size_literal, [globals_capacity].pack("Q")) if @globals_size_literal
       # place data after code, 8-aligned
       emit 0 while pos % 2 != 0
       @data.each do |name, bytes, label_off|

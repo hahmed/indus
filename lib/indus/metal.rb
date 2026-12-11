@@ -22,12 +22,13 @@ module Indus
     def self.run(unit)
       mem = place(unit.code)
       $stderr.puts "indus: code at 0x#{mem.to_i.to_s(16)}" if ENV["INDUS_DEBUG"]
-      heap_bytes = [1 << 28, (GC.enabled? ? GC.semispace_bytes : 0) + 4096].max # the globals page and the first from-space
+      global_bytes = unit.asm.globals_bytes
+      heap_bytes = [1 << 28, (GC.enabled? ? GC.semispace_bytes : 0)].max + global_bytes
       heap = MMAP.call(nil, heap_bytes, 3, 0x1002, -1, 0)
       heap[unit.globals.fetch(:__gc_from_end), 8] = [heap.to_i + heap_bytes].pack("Q") # rt_alloc's bound, GC or not
       if GC.enabled?
         size = GC.semispace_bytes
-        from = heap.to_i + 4096
+        from = heap.to_i + global_bytes
         to = MMAP.call(nil, size, 3, 0x1002, -1, 0).to_i
         bitmap = MMAP.call(nil, size / 128 + 4096, 3, 0x1002, -1, 0).to_i
         work = MMAP.call(nil, 1 << 26, 3, 0x1002, -1, 0).to_i
@@ -68,7 +69,7 @@ module Indus
           total = heap[unit.globals[:__gc_allocated], 8].unpack1("Q") + used # bytes that reached the heap (regions and stack objects excluded)
           $stderr.puts "indus: heap #{used >= 1 << 20 ? "#{(used / 1048576.0).round(1)} MB" : "#{used / 1024} KB"} live-ish after #{n} collections, #{(total / 1048576.0).round(1)} MB allocated"
         else
-          used = heap[off, 8].unpack1("Q") - heap.to_i - 4096
+          used = heap[off, 8].unpack1("Q") - heap.to_i - global_bytes
           $stderr.puts "indus: heap #{used >= 1 << 20 ? "#{(used / 1048576.0).round(1)} MB" : "#{used / 1024} KB"}"
         end
       end

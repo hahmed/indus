@@ -1,0 +1,2368 @@
+{
+  "source_pin": {
+    "path": "vendor/date_core.c",
+    "sha256": "c924c97b67cbe87cb1d1f48197547bfd5d0ecc2007bab5788505908a6b744aa5",
+    "init_function": "Init_date_core",
+    "line_range": [
+      9478,
+      10059
+    ]
+  },
+  "target_preprocessor_config": {
+    "target": "arm64-darwin-lp64-ruby4.0-release",
+    "macros": {
+      "NDEBUG": true,
+      "HAVE_RB_EXT_RACTOR_SAFE": true,
+      "LONG_MAX_DIV_DAY_GT_NS": true,
+      "HAVE_LONG_LONG": true
+    }
+  },
+  "target_macro_provenance": {
+    "LONG_MAX_DIV_DAY_GT_NS": "pinned_abi_fact (arm64-darwin LP64: LONG_MAX == 2^63-1)",
+    "HAVE_LONG_LONG": "pinned_abi_fact (C11 arm64-darwin)",
+    "HAVE_RB_EXT_RACTOR_SAFE": "pinned_ruby_header_fact (Ruby 4.0)",
+    "NDEBUG": "assumed_release_profile (NOT a header fact; must match pinned build profile -DNDEBUG)",
+    "source_accounting_only": true,
+    "note": "zero_drop_verified is source-statement accounting only, NOT a runtime effect proof."
+  },
+  "mk_ary_of_str_verified_semantics": {
+    "source_span": "date_core.c:9448..9467",
+    "cruby_oracle": "ruby-4.0.10 --disable-gems -rdate",
+    "outer_array_frozen": true,
+    "non_nil_elements_frozen": true,
+    "element_encoding": "US-ASCII",
+    "null_entries": "nil (MONTHNAMES[0], ABBR_MONTHNAMES[0])"
+  },
+  "seam_contract": {
+    "mode": "ir_import_source_effect_call_sites",
+    "allocating_c_callbacks": false,
+    "precomputed_captured_values": false,
+    "allocator_policy": "install_unavailable_allocation_contract (never skip; constructor/allocate calls refuse pending TypedData)",
+    "managed_alloc_factories": [
+      "Rational.__private_new2",
+      "Integer.__from_macro_mul",
+      "mk_ary_of_str"
+    ],
+    "permanent_root_op": "ir_permanent_typed_root"
+  },
+  "ir_op_counts": {
+    "define_alloc_refusal": 2,
+    "define_class": 3,
+    "define_const_macro": 4,
+    "define_method_refusal": 144,
+    "include_module": 1,
+    "intern_id_slot": 4,
+    "intern_sym_slot": 10,
+    "ir_managed_alloc": 2,
+    "ir_managed_const_alloc": 4,
+    "ir_permanent_typed_root": 2,
+    "native_ractor_safe": 1,
+    "reopen_core_method_refusal": 3,
+    "static_float_slot": 2,
+    "undef_singleton_method": 1
+  },
+  "total_ir_ops": 183,
+  "ordered_ir_ops": [
+    {
+      "order": 1,
+      "stmt_index": 1,
+      "line": 9480,
+      "ir_op": [
+        "native_ractor_safe",
+        true
+      ]
+    },
+    {
+      "order": 2,
+      "stmt_index": 2,
+      "line": 9482,
+      "ir_op": [
+        "intern_id_slot",
+        "id_cmp",
+        "<=>"
+      ]
+    },
+    {
+      "order": 3,
+      "stmt_index": 3,
+      "line": 9483,
+      "ir_op": [
+        "intern_id_slot",
+        "id_le_p",
+        "<="
+      ]
+    },
+    {
+      "order": 4,
+      "stmt_index": 4,
+      "line": 9484,
+      "ir_op": [
+        "intern_id_slot",
+        "id_ge_p",
+        ">="
+      ]
+    },
+    {
+      "order": 5,
+      "stmt_index": 5,
+      "line": 9485,
+      "ir_op": [
+        "intern_id_slot",
+        "id_eqeq_p",
+        "=="
+      ]
+    },
+    {
+      "order": 6,
+      "stmt_index": 6,
+      "line": 9487,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_year",
+        "year"
+      ]
+    },
+    {
+      "order": 7,
+      "stmt_index": 7,
+      "line": 9488,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_month",
+        "month"
+      ]
+    },
+    {
+      "order": 8,
+      "stmt_index": 8,
+      "line": 9489,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_yday",
+        "yday"
+      ]
+    },
+    {
+      "order": 9,
+      "stmt_index": 9,
+      "line": 9490,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_wday",
+        "wday"
+      ]
+    },
+    {
+      "order": 10,
+      "stmt_index": 10,
+      "line": 9491,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_day",
+        "day"
+      ]
+    },
+    {
+      "order": 11,
+      "stmt_index": 11,
+      "line": 9492,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_hour",
+        "hour"
+      ]
+    },
+    {
+      "order": 12,
+      "stmt_index": 12,
+      "line": 9493,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_min",
+        "min"
+      ]
+    },
+    {
+      "order": 13,
+      "stmt_index": 13,
+      "line": 9494,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_sec",
+        "sec"
+      ]
+    },
+    {
+      "order": 14,
+      "stmt_index": 14,
+      "line": 9495,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_sec_fraction",
+        "sec_fraction"
+      ]
+    },
+    {
+      "order": 15,
+      "stmt_index": 15,
+      "line": 9496,
+      "ir_op": [
+        "intern_sym_slot",
+        "sym_zone",
+        "zone"
+      ]
+    },
+    {
+      "order": 16,
+      "stmt_index": 16,
+      "line": 9498,
+      "ir_op": [
+        "ir_managed_alloc",
+        "half_days_in_day",
+        "Rational.__private_new2",
+        [
+          1,
+          2
+        ]
+      ]
+    },
+    {
+      "order": 17,
+      "stmt_index": 17,
+      "line": 9499,
+      "ir_op": [
+        "ir_permanent_typed_root",
+        "half_days_in_day"
+      ]
+    },
+    {
+      "order": 18,
+      "stmt_index": 18,
+      "line": 9502,
+      "ir_op": [
+        "ir_managed_alloc",
+        "day_in_nanoseconds",
+        "Integer.__from_macro_mul",
+        [
+          "DAY_IN_SECONDS",
+          "SECOND_IN_NANOSECONDS"
+        ]
+      ]
+    },
+    {
+      "order": 19,
+      "stmt_index": 21,
+      "line": 9511,
+      "ir_op": [
+        "ir_permanent_typed_root",
+        "day_in_nanoseconds"
+      ]
+    },
+    {
+      "order": 20,
+      "stmt_index": 22,
+      "line": 9513,
+      "ir_op": [
+        "static_float_slot",
+        "positive_inf",
+        "+INFINITY"
+      ]
+    },
+    {
+      "order": 21,
+      "stmt_index": 23,
+      "line": 9514,
+      "ir_op": [
+        "static_float_slot",
+        "negative_inf",
+        "-INFINITY"
+      ]
+    },
+    {
+      "order": 22,
+      "stmt_index": 24,
+      "line": 9589,
+      "ir_op": [
+        "define_class",
+        "Date",
+        "Object"
+      ]
+    },
+    {
+      "order": 23,
+      "stmt_index": 25,
+      "line": 9592,
+      "ir_op": [
+        "define_class",
+        "Date::Error",
+        "ArgumentError"
+      ]
+    },
+    {
+      "order": 24,
+      "stmt_index": 26,
+      "line": 9594,
+      "ir_op": [
+        "include_module",
+        "Date",
+        "Comparable"
+      ]
+    },
+    {
+      "order": 25,
+      "stmt_index": 27,
+      "line": 9599,
+      "ir_op": [
+        "ir_managed_const_alloc",
+        "Date",
+        "MONTHNAMES",
+        "mk_ary_of_str",
+        13,
+        "monthnames"
+      ]
+    },
+    {
+      "order": 26,
+      "stmt_index": 28,
+      "line": 9604,
+      "ir_op": [
+        "ir_managed_const_alloc",
+        "Date",
+        "ABBR_MONTHNAMES",
+        "mk_ary_of_str",
+        13,
+        "abbr_monthnames"
+      ]
+    },
+    {
+      "order": 27,
+      "stmt_index": 29,
+      "line": 9610,
+      "ir_op": [
+        "ir_managed_const_alloc",
+        "Date",
+        "DAYNAMES",
+        "mk_ary_of_str",
+        7,
+        "daynames"
+      ]
+    },
+    {
+      "order": 28,
+      "stmt_index": 30,
+      "line": 9615,
+      "ir_op": [
+        "ir_managed_const_alloc",
+        "Date",
+        "ABBR_DAYNAMES",
+        "mk_ary_of_str",
+        7,
+        "abbr_daynames"
+      ]
+    },
+    {
+      "order": 29,
+      "stmt_index": 31,
+      "line": 9620,
+      "ir_op": [
+        "define_const_macro",
+        "Date",
+        "ITALY",
+        "macro_int",
+        "INT2FIX(ITALY)"
+      ]
+    },
+    {
+      "order": 30,
+      "stmt_index": 32,
+      "line": 9625,
+      "ir_op": [
+        "define_const_macro",
+        "Date",
+        "ENGLAND",
+        "macro_int",
+        "INT2FIX(ENGLAND)"
+      ]
+    },
+    {
+      "order": 31,
+      "stmt_index": 33,
+      "line": 9630,
+      "ir_op": [
+        "define_const_macro",
+        "Date",
+        "JULIAN",
+        "macro_float",
+        "DBL2NUM(JULIAN)"
+      ]
+    },
+    {
+      "order": 32,
+      "stmt_index": 34,
+      "line": 9635,
+      "ir_op": [
+        "define_const_macro",
+        "Date",
+        "GREGORIAN",
+        "macro_float",
+        "DBL2NUM(GREGORIAN)"
+      ]
+    },
+    {
+      "order": 33,
+      "stmt_index": 35,
+      "line": 9637,
+      "ir_op": [
+        "define_alloc_refusal",
+        "Date",
+        "d_lite_s_alloc_simple",
+        {
+          "install_unavailable_allocation_contract": true,
+          "skip_allowed": false
+        }
+      ]
+    },
+    {
+      "order": 34,
+      "stmt_index": 43,
+      "line": 9656,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "valid_jd?",
+        "date_s_valid_jd_p",
+        -1
+      ]
+    },
+    {
+      "order": 35,
+      "stmt_index": 44,
+      "line": 9657,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "valid_ordinal?",
+        "date_s_valid_ordinal_p",
+        -1
+      ]
+    },
+    {
+      "order": 36,
+      "stmt_index": 45,
+      "line": 9659,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "valid_civil?",
+        "date_s_valid_civil_p",
+        -1
+      ]
+    },
+    {
+      "order": 37,
+      "stmt_index": 46,
+      "line": 9660,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "valid_date?",
+        "date_s_valid_civil_p",
+        -1
+      ]
+    },
+    {
+      "order": 38,
+      "stmt_index": 47,
+      "line": 9661,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "valid_commercial?",
+        "date_s_valid_commercial_p",
+        -1
+      ]
+    },
+    {
+      "order": 39,
+      "stmt_index": 51,
+      "line": 9673,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "julian_leap?",
+        "date_s_julian_leap_p",
+        1
+      ]
+    },
+    {
+      "order": 40,
+      "stmt_index": 52,
+      "line": 9674,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "gregorian_leap?",
+        "date_s_gregorian_leap_p",
+        1
+      ]
+    },
+    {
+      "order": 41,
+      "stmt_index": 53,
+      "line": 9676,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "leap?",
+        "date_s_gregorian_leap_p",
+        1
+      ]
+    },
+    {
+      "order": 42,
+      "stmt_index": 56,
+      "line": 9684,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "jd",
+        "date_s_jd",
+        -1
+      ]
+    },
+    {
+      "order": 43,
+      "stmt_index": 57,
+      "line": 9685,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "ordinal",
+        "date_s_ordinal",
+        -1
+      ]
+    },
+    {
+      "order": 44,
+      "stmt_index": 58,
+      "line": 9686,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "civil",
+        "date_s_civil",
+        -1
+      ]
+    },
+    {
+      "order": 45,
+      "stmt_index": 59,
+      "line": 9687,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "commercial",
+        "date_s_commercial",
+        -1
+      ]
+    },
+    {
+      "order": 46,
+      "stmt_index": 62,
+      "line": 9694,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "today",
+        "date_s_today",
+        -1
+      ]
+    },
+    {
+      "order": 47,
+      "stmt_index": 63,
+      "line": 9695,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_strptime",
+        "date_s__strptime",
+        -1
+      ]
+    },
+    {
+      "order": 48,
+      "stmt_index": 64,
+      "line": 9696,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "strptime",
+        "date_s_strptime",
+        -1
+      ]
+    },
+    {
+      "order": 49,
+      "stmt_index": 65,
+      "line": 9697,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_parse",
+        "date_s__parse",
+        -1
+      ]
+    },
+    {
+      "order": 50,
+      "stmt_index": 66,
+      "line": 9698,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "parse",
+        "date_s_parse",
+        -1
+      ]
+    },
+    {
+      "order": 51,
+      "stmt_index": 67,
+      "line": 9699,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_iso8601",
+        "date_s__iso8601",
+        -1
+      ]
+    },
+    {
+      "order": 52,
+      "stmt_index": 68,
+      "line": 9700,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "iso8601",
+        "date_s_iso8601",
+        -1
+      ]
+    },
+    {
+      "order": 53,
+      "stmt_index": 69,
+      "line": 9701,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_rfc3339",
+        "date_s__rfc3339",
+        -1
+      ]
+    },
+    {
+      "order": 54,
+      "stmt_index": 70,
+      "line": 9702,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "rfc3339",
+        "date_s_rfc3339",
+        -1
+      ]
+    },
+    {
+      "order": 55,
+      "stmt_index": 71,
+      "line": 9703,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_xmlschema",
+        "date_s__xmlschema",
+        -1
+      ]
+    },
+    {
+      "order": 56,
+      "stmt_index": 72,
+      "line": 9704,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "xmlschema",
+        "date_s_xmlschema",
+        -1
+      ]
+    },
+    {
+      "order": 57,
+      "stmt_index": 73,
+      "line": 9705,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_rfc2822",
+        "date_s__rfc2822",
+        -1
+      ]
+    },
+    {
+      "order": 58,
+      "stmt_index": 74,
+      "line": 9706,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_rfc822",
+        "date_s__rfc2822",
+        -1
+      ]
+    },
+    {
+      "order": 59,
+      "stmt_index": 75,
+      "line": 9707,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "rfc2822",
+        "date_s_rfc2822",
+        -1
+      ]
+    },
+    {
+      "order": 60,
+      "stmt_index": 76,
+      "line": 9708,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "rfc822",
+        "date_s_rfc2822",
+        -1
+      ]
+    },
+    {
+      "order": 61,
+      "stmt_index": 77,
+      "line": 9709,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_httpdate",
+        "date_s__httpdate",
+        -1
+      ]
+    },
+    {
+      "order": 62,
+      "stmt_index": 78,
+      "line": 9710,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "httpdate",
+        "date_s_httpdate",
+        -1
+      ]
+    },
+    {
+      "order": 63,
+      "stmt_index": 79,
+      "line": 9711,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_jisx0301",
+        "date_s__jisx0301",
+        -1
+      ]
+    },
+    {
+      "order": 64,
+      "stmt_index": 80,
+      "line": 9712,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "jisx0301",
+        "date_s_jisx0301",
+        -1
+      ]
+    },
+    {
+      "order": 65,
+      "stmt_index": 81,
+      "line": 9714,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "initialize",
+        "date_initialize",
+        -1
+      ]
+    },
+    {
+      "order": 66,
+      "stmt_index": 82,
+      "line": 9715,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "initialize_copy",
+        "d_lite_initialize_copy",
+        1
+      ]
+    },
+    {
+      "order": 67,
+      "stmt_index": 84,
+      "line": 9721,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "ajd",
+        "d_lite_ajd",
+        0
+      ]
+    },
+    {
+      "order": 68,
+      "stmt_index": 85,
+      "line": 9722,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "amjd",
+        "d_lite_amjd",
+        0
+      ]
+    },
+    {
+      "order": 69,
+      "stmt_index": 86,
+      "line": 9723,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "jd",
+        "d_lite_jd",
+        0
+      ]
+    },
+    {
+      "order": 70,
+      "stmt_index": 87,
+      "line": 9724,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "mjd",
+        "d_lite_mjd",
+        0
+      ]
+    },
+    {
+      "order": 71,
+      "stmt_index": 88,
+      "line": 9725,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "ld",
+        "d_lite_ld",
+        0
+      ]
+    },
+    {
+      "order": 72,
+      "stmt_index": 89,
+      "line": 9727,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "year",
+        "d_lite_year",
+        0
+      ]
+    },
+    {
+      "order": 73,
+      "stmt_index": 90,
+      "line": 9728,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "yday",
+        "d_lite_yday",
+        0
+      ]
+    },
+    {
+      "order": 74,
+      "stmt_index": 91,
+      "line": 9729,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "mon",
+        "d_lite_mon",
+        0
+      ]
+    },
+    {
+      "order": 75,
+      "stmt_index": 92,
+      "line": 9730,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "month",
+        "d_lite_mon",
+        0
+      ]
+    },
+    {
+      "order": 76,
+      "stmt_index": 93,
+      "line": 9731,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "mday",
+        "d_lite_mday",
+        0
+      ]
+    },
+    {
+      "order": 77,
+      "stmt_index": 94,
+      "line": 9732,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "day",
+        "d_lite_mday",
+        0
+      ]
+    },
+    {
+      "order": 78,
+      "stmt_index": 95,
+      "line": 9733,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "day_fraction",
+        "d_lite_day_fraction",
+        0
+      ]
+    },
+    {
+      "order": 79,
+      "stmt_index": 96,
+      "line": 9735,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "cwyear",
+        "d_lite_cwyear",
+        0
+      ]
+    },
+    {
+      "order": 80,
+      "stmt_index": 97,
+      "line": 9736,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "cweek",
+        "d_lite_cweek",
+        0
+      ]
+    },
+    {
+      "order": 81,
+      "stmt_index": 98,
+      "line": 9737,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "cwday",
+        "d_lite_cwday",
+        0
+      ]
+    },
+    {
+      "order": 82,
+      "stmt_index": 101,
+      "line": 9744,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "wday",
+        "d_lite_wday",
+        0
+      ]
+    },
+    {
+      "order": 83,
+      "stmt_index": 102,
+      "line": 9746,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "sunday?",
+        "d_lite_sunday_p",
+        0
+      ]
+    },
+    {
+      "order": 84,
+      "stmt_index": 103,
+      "line": 9747,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "monday?",
+        "d_lite_monday_p",
+        0
+      ]
+    },
+    {
+      "order": 85,
+      "stmt_index": 104,
+      "line": 9748,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "tuesday?",
+        "d_lite_tuesday_p",
+        0
+      ]
+    },
+    {
+      "order": 86,
+      "stmt_index": 105,
+      "line": 9749,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "wednesday?",
+        "d_lite_wednesday_p",
+        0
+      ]
+    },
+    {
+      "order": 87,
+      "stmt_index": 106,
+      "line": 9750,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "thursday?",
+        "d_lite_thursday_p",
+        0
+      ]
+    },
+    {
+      "order": 88,
+      "stmt_index": 107,
+      "line": 9751,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "friday?",
+        "d_lite_friday_p",
+        0
+      ]
+    },
+    {
+      "order": 89,
+      "stmt_index": 108,
+      "line": 9752,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "saturday?",
+        "d_lite_saturday_p",
+        0
+      ]
+    },
+    {
+      "order": 90,
+      "stmt_index": 110,
+      "line": 9758,
+      "ir_op": [
+        "define_method_refusal",
+        "private_method",
+        "Date",
+        "hour",
+        "d_lite_zero",
+        0
+      ]
+    },
+    {
+      "order": 91,
+      "stmt_index": 111,
+      "line": 9759,
+      "ir_op": [
+        "define_method_refusal",
+        "private_method",
+        "Date",
+        "min",
+        "d_lite_zero",
+        0
+      ]
+    },
+    {
+      "order": 92,
+      "stmt_index": 112,
+      "line": 9760,
+      "ir_op": [
+        "define_method_refusal",
+        "private_method",
+        "Date",
+        "minute",
+        "d_lite_zero",
+        0
+      ]
+    },
+    {
+      "order": 93,
+      "stmt_index": 113,
+      "line": 9761,
+      "ir_op": [
+        "define_method_refusal",
+        "private_method",
+        "Date",
+        "sec",
+        "d_lite_zero",
+        0
+      ]
+    },
+    {
+      "order": 94,
+      "stmt_index": 114,
+      "line": 9762,
+      "ir_op": [
+        "define_method_refusal",
+        "private_method",
+        "Date",
+        "second",
+        "d_lite_zero",
+        0
+      ]
+    },
+    {
+      "order": 95,
+      "stmt_index": 115,
+      "line": 9764,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "julian?",
+        "d_lite_julian_p",
+        0
+      ]
+    },
+    {
+      "order": 96,
+      "stmt_index": 116,
+      "line": 9765,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "gregorian?",
+        "d_lite_gregorian_p",
+        0
+      ]
+    },
+    {
+      "order": 97,
+      "stmt_index": 117,
+      "line": 9766,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "leap?",
+        "d_lite_leap_p",
+        0
+      ]
+    },
+    {
+      "order": 98,
+      "stmt_index": 118,
+      "line": 9768,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "start",
+        "d_lite_start",
+        0
+      ]
+    },
+    {
+      "order": 99,
+      "stmt_index": 119,
+      "line": 9769,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "new_start",
+        "d_lite_new_start",
+        -1
+      ]
+    },
+    {
+      "order": 100,
+      "stmt_index": 120,
+      "line": 9770,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "italy",
+        "d_lite_italy",
+        0
+      ]
+    },
+    {
+      "order": 101,
+      "stmt_index": 121,
+      "line": 9771,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "england",
+        "d_lite_england",
+        0
+      ]
+    },
+    {
+      "order": 102,
+      "stmt_index": 122,
+      "line": 9772,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "julian",
+        "d_lite_julian",
+        0
+      ]
+    },
+    {
+      "order": 103,
+      "stmt_index": 123,
+      "line": 9773,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "gregorian",
+        "d_lite_gregorian",
+        0
+      ]
+    },
+    {
+      "order": 104,
+      "stmt_index": 124,
+      "line": 9775,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "+",
+        "d_lite_plus",
+        1
+      ]
+    },
+    {
+      "order": 105,
+      "stmt_index": 125,
+      "line": 9776,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "-",
+        "d_lite_minus",
+        1
+      ]
+    },
+    {
+      "order": 106,
+      "stmt_index": 126,
+      "line": 9778,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "next_day",
+        "d_lite_next_day",
+        -1
+      ]
+    },
+    {
+      "order": 107,
+      "stmt_index": 127,
+      "line": 9779,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "prev_day",
+        "d_lite_prev_day",
+        -1
+      ]
+    },
+    {
+      "order": 108,
+      "stmt_index": 128,
+      "line": 9780,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "next",
+        "d_lite_next",
+        0
+      ]
+    },
+    {
+      "order": 109,
+      "stmt_index": 129,
+      "line": 9781,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "succ",
+        "d_lite_next",
+        0
+      ]
+    },
+    {
+      "order": 110,
+      "stmt_index": 130,
+      "line": 9783,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        ">>",
+        "d_lite_rshift",
+        1
+      ]
+    },
+    {
+      "order": 111,
+      "stmt_index": 131,
+      "line": 9784,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "<<",
+        "d_lite_lshift",
+        1
+      ]
+    },
+    {
+      "order": 112,
+      "stmt_index": 132,
+      "line": 9786,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "next_month",
+        "d_lite_next_month",
+        -1
+      ]
+    },
+    {
+      "order": 113,
+      "stmt_index": 133,
+      "line": 9787,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "prev_month",
+        "d_lite_prev_month",
+        -1
+      ]
+    },
+    {
+      "order": 114,
+      "stmt_index": 134,
+      "line": 9788,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "next_year",
+        "d_lite_next_year",
+        -1
+      ]
+    },
+    {
+      "order": 115,
+      "stmt_index": 135,
+      "line": 9789,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "prev_year",
+        "d_lite_prev_year",
+        -1
+      ]
+    },
+    {
+      "order": 116,
+      "stmt_index": 136,
+      "line": 9791,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "step",
+        "d_lite_step",
+        -1
+      ]
+    },
+    {
+      "order": 117,
+      "stmt_index": 137,
+      "line": 9792,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "upto",
+        "d_lite_upto",
+        1
+      ]
+    },
+    {
+      "order": 118,
+      "stmt_index": 138,
+      "line": 9793,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "downto",
+        "d_lite_downto",
+        1
+      ]
+    },
+    {
+      "order": 119,
+      "stmt_index": 139,
+      "line": 9795,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "<=>",
+        "d_lite_cmp",
+        1
+      ]
+    },
+    {
+      "order": 120,
+      "stmt_index": 140,
+      "line": 9796,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "===",
+        "d_lite_equal",
+        1
+      ]
+    },
+    {
+      "order": 121,
+      "stmt_index": 141,
+      "line": 9797,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "eql?",
+        "d_lite_eql_p",
+        1
+      ]
+    },
+    {
+      "order": 122,
+      "stmt_index": 142,
+      "line": 9798,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "hash",
+        "d_lite_hash",
+        0
+      ]
+    },
+    {
+      "order": 123,
+      "stmt_index": 143,
+      "line": 9800,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "to_s",
+        "d_lite_to_s",
+        0
+      ]
+    },
+    {
+      "order": 124,
+      "stmt_index": 145,
+      "line": 9804,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "inspect",
+        "d_lite_inspect",
+        0
+      ]
+    },
+    {
+      "order": 125,
+      "stmt_index": 146,
+      "line": 9806,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "strftime",
+        "d_lite_strftime",
+        -1
+      ]
+    },
+    {
+      "order": 126,
+      "stmt_index": 147,
+      "line": 9808,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "asctime",
+        "d_lite_asctime",
+        0
+      ]
+    },
+    {
+      "order": 127,
+      "stmt_index": 148,
+      "line": 9809,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "ctime",
+        "d_lite_asctime",
+        0
+      ]
+    },
+    {
+      "order": 128,
+      "stmt_index": 149,
+      "line": 9810,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "iso8601",
+        "d_lite_iso8601",
+        0
+      ]
+    },
+    {
+      "order": 129,
+      "stmt_index": 150,
+      "line": 9811,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "xmlschema",
+        "d_lite_iso8601",
+        0
+      ]
+    },
+    {
+      "order": 130,
+      "stmt_index": 151,
+      "line": 9812,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "rfc3339",
+        "d_lite_rfc3339",
+        0
+      ]
+    },
+    {
+      "order": 131,
+      "stmt_index": 152,
+      "line": 9813,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "rfc2822",
+        "d_lite_rfc2822",
+        0
+      ]
+    },
+    {
+      "order": 132,
+      "stmt_index": 153,
+      "line": 9814,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "rfc822",
+        "d_lite_rfc2822",
+        0
+      ]
+    },
+    {
+      "order": 133,
+      "stmt_index": 154,
+      "line": 9815,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "httpdate",
+        "d_lite_httpdate",
+        0
+      ]
+    },
+    {
+      "order": 134,
+      "stmt_index": 155,
+      "line": 9816,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "jisx0301",
+        "d_lite_jisx0301",
+        0
+      ]
+    },
+    {
+      "order": 135,
+      "stmt_index": 156,
+      "line": 9818,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "deconstruct_keys",
+        "d_lite_deconstruct_keys",
+        1
+      ]
+    },
+    {
+      "order": 136,
+      "stmt_index": 158,
+      "line": 9823,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "marshal_dump",
+        "d_lite_marshal_dump",
+        0
+      ]
+    },
+    {
+      "order": 137,
+      "stmt_index": 159,
+      "line": 9824,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "marshal_load",
+        "d_lite_marshal_load",
+        1
+      ]
+    },
+    {
+      "order": 138,
+      "stmt_index": 160,
+      "line": 9825,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "Date",
+        "_load",
+        "date_s__load",
+        1
+      ]
+    },
+    {
+      "order": 139,
+      "stmt_index": 161,
+      "line": 9969,
+      "ir_op": [
+        "define_class",
+        "DateTime",
+        "Date"
+      ]
+    },
+    {
+      "order": 140,
+      "stmt_index": 162,
+      "line": 9970,
+      "ir_op": [
+        "define_alloc_refusal",
+        "DateTime",
+        "d_lite_s_alloc_complex",
+        {
+          "install_unavailable_allocation_contract": true,
+          "skip_allowed": false
+        }
+      ]
+    },
+    {
+      "order": 141,
+      "stmt_index": 163,
+      "line": 9972,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "jd",
+        "datetime_s_jd",
+        -1
+      ]
+    },
+    {
+      "order": 142,
+      "stmt_index": 164,
+      "line": 9973,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "ordinal",
+        "datetime_s_ordinal",
+        -1
+      ]
+    },
+    {
+      "order": 143,
+      "stmt_index": 165,
+      "line": 9974,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "civil",
+        "datetime_s_civil",
+        -1
+      ]
+    },
+    {
+      "order": 144,
+      "stmt_index": 166,
+      "line": 9975,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "new",
+        "datetime_s_civil",
+        -1
+      ]
+    },
+    {
+      "order": 145,
+      "stmt_index": 167,
+      "line": 9976,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "commercial",
+        "datetime_s_commercial",
+        -1
+      ]
+    },
+    {
+      "order": 146,
+      "stmt_index": 170,
+      "line": 9986,
+      "ir_op": [
+        "undef_singleton_method",
+        "singleton_class(DateTime)",
+        "today"
+      ]
+    },
+    {
+      "order": 147,
+      "stmt_index": 171,
+      "line": 9988,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "now",
+        "datetime_s_now",
+        -1
+      ]
+    },
+    {
+      "order": 148,
+      "stmt_index": 172,
+      "line": 9989,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "_strptime",
+        "datetime_s__strptime",
+        -1
+      ]
+    },
+    {
+      "order": 149,
+      "stmt_index": 173,
+      "line": 9991,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "strptime",
+        "datetime_s_strptime",
+        -1
+      ]
+    },
+    {
+      "order": 150,
+      "stmt_index": 174,
+      "line": 9993,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "parse",
+        "datetime_s_parse",
+        -1
+      ]
+    },
+    {
+      "order": 151,
+      "stmt_index": 175,
+      "line": 9995,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "iso8601",
+        "datetime_s_iso8601",
+        -1
+      ]
+    },
+    {
+      "order": 152,
+      "stmt_index": 176,
+      "line": 9997,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "rfc3339",
+        "datetime_s_rfc3339",
+        -1
+      ]
+    },
+    {
+      "order": 153,
+      "stmt_index": 177,
+      "line": 9999,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "xmlschema",
+        "datetime_s_xmlschema",
+        -1
+      ]
+    },
+    {
+      "order": 154,
+      "stmt_index": 178,
+      "line": 10001,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "rfc2822",
+        "datetime_s_rfc2822",
+        -1
+      ]
+    },
+    {
+      "order": 155,
+      "stmt_index": 179,
+      "line": 10003,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "rfc822",
+        "datetime_s_rfc2822",
+        -1
+      ]
+    },
+    {
+      "order": 156,
+      "stmt_index": 180,
+      "line": 10005,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "httpdate",
+        "datetime_s_httpdate",
+        -1
+      ]
+    },
+    {
+      "order": 157,
+      "stmt_index": 181,
+      "line": 10007,
+      "ir_op": [
+        "define_method_refusal",
+        "singleton_method",
+        "DateTime",
+        "jisx0301",
+        "datetime_s_jisx0301",
+        -1
+      ]
+    },
+    {
+      "order": 158,
+      "stmt_index": 182,
+      "line": 10010,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "hour",
+        "d_lite_hour",
+        0
+      ]
+    },
+    {
+      "order": 159,
+      "stmt_index": 183,
+      "line": 10011,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "min",
+        "d_lite_min",
+        0
+      ]
+    },
+    {
+      "order": 160,
+      "stmt_index": 184,
+      "line": 10012,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "minute",
+        "d_lite_min",
+        0
+      ]
+    },
+    {
+      "order": 161,
+      "stmt_index": 185,
+      "line": 10013,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "sec",
+        "d_lite_sec",
+        0
+      ]
+    },
+    {
+      "order": 162,
+      "stmt_index": 186,
+      "line": 10014,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "second",
+        "d_lite_sec",
+        0
+      ]
+    },
+    {
+      "order": 163,
+      "stmt_index": 187,
+      "line": 10015,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "sec_fraction",
+        "d_lite_sec_fraction",
+        0
+      ]
+    },
+    {
+      "order": 164,
+      "stmt_index": 188,
+      "line": 10016,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "second_fraction",
+        "d_lite_sec_fraction",
+        0
+      ]
+    },
+    {
+      "order": 165,
+      "stmt_index": 189,
+      "line": 10017,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "offset",
+        "d_lite_offset",
+        0
+      ]
+    },
+    {
+      "order": 166,
+      "stmt_index": 190,
+      "line": 10018,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "zone",
+        "d_lite_zone",
+        0
+      ]
+    },
+    {
+      "order": 167,
+      "stmt_index": 191,
+      "line": 10019,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "new_offset",
+        "d_lite_new_offset",
+        -1
+      ]
+    },
+    {
+      "order": 168,
+      "stmt_index": 192,
+      "line": 10021,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "to_s",
+        "dt_lite_to_s",
+        0
+      ]
+    },
+    {
+      "order": 169,
+      "stmt_index": 193,
+      "line": 10023,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "strftime",
+        "dt_lite_strftime",
+        -1
+      ]
+    },
+    {
+      "order": 170,
+      "stmt_index": 194,
+      "line": 10025,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "iso8601",
+        "dt_lite_iso8601",
+        -1
+      ]
+    },
+    {
+      "order": 171,
+      "stmt_index": 195,
+      "line": 10026,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "xmlschema",
+        "dt_lite_iso8601",
+        -1
+      ]
+    },
+    {
+      "order": 172,
+      "stmt_index": 196,
+      "line": 10027,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "rfc3339",
+        "dt_lite_rfc3339",
+        -1
+      ]
+    },
+    {
+      "order": 173,
+      "stmt_index": 197,
+      "line": 10028,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "jisx0301",
+        "dt_lite_jisx0301",
+        -1
+      ]
+    },
+    {
+      "order": 174,
+      "stmt_index": 198,
+      "line": 10030,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "deconstruct_keys",
+        "dt_lite_deconstruct_keys",
+        1
+      ]
+    },
+    {
+      "order": 175,
+      "stmt_index": 199,
+      "line": 10034,
+      "ir_op": [
+        "reopen_core_method_refusal",
+        "Time",
+        "to_time",
+        "time_to_time",
+        0
+      ]
+    },
+    {
+      "order": 176,
+      "stmt_index": 200,
+      "line": 10035,
+      "ir_op": [
+        "reopen_core_method_refusal",
+        "Time",
+        "to_date",
+        "time_to_date",
+        0
+      ]
+    },
+    {
+      "order": 177,
+      "stmt_index": 201,
+      "line": 10036,
+      "ir_op": [
+        "reopen_core_method_refusal",
+        "Time",
+        "to_datetime",
+        "time_to_datetime",
+        0
+      ]
+    },
+    {
+      "order": 178,
+      "stmt_index": 202,
+      "line": 10038,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "to_time",
+        "date_to_time",
+        0
+      ]
+    },
+    {
+      "order": 179,
+      "stmt_index": 203,
+      "line": 10039,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "to_date",
+        "date_to_date",
+        0
+      ]
+    },
+    {
+      "order": 180,
+      "stmt_index": 204,
+      "line": 10040,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "Date",
+        "to_datetime",
+        "date_to_datetime",
+        0
+      ]
+    },
+    {
+      "order": 181,
+      "stmt_index": 205,
+      "line": 10042,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "to_time",
+        "datetime_to_time",
+        0
+      ]
+    },
+    {
+      "order": 182,
+      "stmt_index": 206,
+      "line": 10043,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "to_date",
+        "datetime_to_date",
+        0
+      ]
+    },
+    {
+      "order": 183,
+      "stmt_index": 207,
+      "line": 10044,
+      "ir_op": [
+        "define_method_refusal",
+        "method",
+        "DateTime",
+        "to_datetime",
+        "datetime_to_datetime",
+        0
+      ]
+    }
+  ]
+}

@@ -1,0 +1,221 @@
+{
+  "source_sha256": "c924c97b67cbe87cb1d1f48197547bfd5d0ecc2007bab5788505908a6b744aa5",
+  "role": "all_23_raw_preclass_statements_TARGET_PREPROCESS_REQUIRED",
+  "effects": [
+    {
+      "stmt_index": 1,
+      "standalone": true,
+      "category": "ractor_safety",
+      "line": 9480,
+      "conditions": [
+        "ifdef(HAVE_RB_EXT_RACTOR_SAFE)"
+      ],
+      "stmt": "RB_EXT_RACTOR_SAFE(true)",
+      "reason": "Marks extension Ractor-safe at runtime"
+    },
+    {
+      "stmt_index": 2,
+      "standalone": true,
+      "category": "intern_id_cache",
+      "line": 9482,
+      "conditions": [],
+      "stmt": "id_cmp = rb_intern_const(\"<=>\")",
+      "reason": "Caches interned ID \"<=>\" in C static id_cmp"
+    },
+    {
+      "stmt_index": 3,
+      "standalone": true,
+      "category": "intern_id_cache",
+      "line": 9483,
+      "conditions": [],
+      "stmt": "id_le_p = rb_intern_const(\"<=\")",
+      "reason": "Caches interned ID \"<=\" in C static id_le_p"
+    },
+    {
+      "stmt_index": 4,
+      "standalone": true,
+      "category": "intern_id_cache",
+      "line": 9484,
+      "conditions": [],
+      "stmt": "id_ge_p = rb_intern_const(\">=\")",
+      "reason": "Caches interned ID \">=\" in C static id_ge_p"
+    },
+    {
+      "stmt_index": 5,
+      "standalone": true,
+      "category": "intern_id_cache",
+      "line": 9485,
+      "conditions": [],
+      "stmt": "id_eqeq_p = rb_intern_const(\"==\")",
+      "reason": "Caches interned ID \"==\" in C static id_eqeq_p"
+    },
+    {
+      "stmt_index": 6,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9487,
+      "conditions": [],
+      "stmt": "sym_year = ID2SYM(rb_intern_const(\"year\"))",
+      "reason": "Caches interned Symbol \"year\" in C static sym_year"
+    },
+    {
+      "stmt_index": 7,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9488,
+      "conditions": [],
+      "stmt": "sym_month = ID2SYM(rb_intern_const(\"month\"))",
+      "reason": "Caches interned Symbol \"month\" in C static sym_month"
+    },
+    {
+      "stmt_index": 8,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9489,
+      "conditions": [],
+      "stmt": "sym_yday = ID2SYM(rb_intern_const(\"yday\"))",
+      "reason": "Caches interned Symbol \"yday\" in C static sym_yday"
+    },
+    {
+      "stmt_index": 9,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9490,
+      "conditions": [],
+      "stmt": "sym_wday = ID2SYM(rb_intern_const(\"wday\"))",
+      "reason": "Caches interned Symbol \"wday\" in C static sym_wday"
+    },
+    {
+      "stmt_index": 10,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9491,
+      "conditions": [],
+      "stmt": "sym_day = ID2SYM(rb_intern_const(\"day\"))",
+      "reason": "Caches interned Symbol \"day\" in C static sym_day"
+    },
+    {
+      "stmt_index": 11,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9492,
+      "conditions": [],
+      "stmt": "sym_hour = ID2SYM(rb_intern_const(\"hour\"))",
+      "reason": "Caches interned Symbol \"hour\" in C static sym_hour"
+    },
+    {
+      "stmt_index": 12,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9493,
+      "conditions": [],
+      "stmt": "sym_min = ID2SYM(rb_intern_const(\"min\"))",
+      "reason": "Caches interned Symbol \"min\" in C static sym_min"
+    },
+    {
+      "stmt_index": 13,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9494,
+      "conditions": [],
+      "stmt": "sym_sec = ID2SYM(rb_intern_const(\"sec\"))",
+      "reason": "Caches interned Symbol \"sec\" in C static sym_sec"
+    },
+    {
+      "stmt_index": 14,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9495,
+      "conditions": [],
+      "stmt": "sym_sec_fraction = ID2SYM(rb_intern_const(\"sec_fraction\"))",
+      "reason": "Caches interned Symbol \"sec_fraction\" in C static sym_sec_fraction"
+    },
+    {
+      "stmt_index": 15,
+      "standalone": true,
+      "category": "intern_symbol_cache",
+      "line": 9496,
+      "conditions": [],
+      "stmt": "sym_zone = ID2SYM(rb_intern_const(\"zone\"))",
+      "reason": "Caches interned Symbol \"zone\" in C static sym_zone"
+    },
+    {
+      "stmt_index": 16,
+      "standalone": true,
+      "category": "managed_value_allocation",
+      "line": 9498,
+      "conditions": [],
+      "stmt": "half_days_in_day = rb_rational_new2(INT2FIX(1), INT2FIX(2))",
+      "reason": "Allocates/computes Ruby numeric VALUE via rb_rational_new2 into C static half_days_in_day"
+    },
+    {
+      "stmt_index": 17,
+      "standalone": true,
+      "category": "gc_permanent_root",
+      "line": 9499,
+      "conditions": [],
+      "stmt": "rb_gc_register_mark_object(half_days_in_day)",
+      "reason": "Registers C static VALUE half_days_in_day as permanent GC root"
+    },
+    {
+      "stmt_index": 18,
+      "standalone": true,
+      "category": "managed_value_allocation",
+      "line": 9502,
+      "conditions": [
+        "if((LONG_MAX / DAY_IN_SECONDS) > SECOND_IN_NANOSECONDS)"
+      ],
+      "stmt": "day_in_nanoseconds = LONG2NUM((long)DAY_IN_SECONDS * SECOND_IN_NANOSECONDS)",
+      "reason": "Allocates/computes Ruby numeric VALUE via LONG2NUM into C static day_in_nanoseconds"
+    },
+    {
+      "stmt_index": 19,
+      "standalone": true,
+      "category": "managed_value_allocation",
+      "line": 9505,
+      "conditions": [
+        "elif(defined HAVE_LONG_LONG)"
+      ],
+      "stmt": "day_in_nanoseconds = LL2NUM((LONG_LONG)DAY_IN_SECONDS * SECOND_IN_NANOSECONDS)",
+      "reason": "Allocates/computes Ruby numeric VALUE via LL2NUM into C static day_in_nanoseconds"
+    },
+    {
+      "stmt_index": 20,
+      "standalone": true,
+      "category": "managed_value_allocation",
+      "line": 9508,
+      "conditions": [
+        "else(of elif(defined HAVE_LONG_LONG))"
+      ],
+      "stmt": "day_in_nanoseconds = f_mul(INT2FIX(DAY_IN_SECONDS), INT2FIX(SECOND_IN_NANOSECONDS))",
+      "reason": "Allocates/computes Ruby numeric VALUE via f_mul into C static day_in_nanoseconds"
+    },
+    {
+      "stmt_index": 21,
+      "standalone": true,
+      "category": "gc_permanent_root",
+      "line": 9511,
+      "conditions": [],
+      "stmt": "rb_gc_register_mark_object(day_in_nanoseconds)",
+      "reason": "Registers C static VALUE day_in_nanoseconds as permanent GC root"
+    },
+    {
+      "stmt_index": 22,
+      "standalone": true,
+      "category": "c_static_float_init",
+      "line": 9513,
+      "conditions": [],
+      "stmt": "positive_inf = +INFINITY",
+      "reason": "Initializes C static double positive_inf to +INFINITY"
+    },
+    {
+      "stmt_index": 23,
+      "standalone": true,
+      "category": "c_static_float_init",
+      "line": 9514,
+      "conditions": [],
+      "stmt": "negative_inf = -INFINITY",
+      "reason": "Initializes C static double negative_inf to -INFINITY"
+    }
+  ]
+}

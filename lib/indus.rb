@@ -38,7 +38,7 @@ module Indus
 
   # standalone: nil (run in-process via libc write), :darwin or :linux
   PRELUDE_GC = File.read(File.join(__dir__, "indus/rt/gc.rb"))
-  PRELUDE_CORE = %w[grisu core big format enum libm regex pack context fiber].map { File.read(File.join(__dir__, "indus/rt/#{_1}.rb")) }.join("\n")
+  PRELUDE_CORE = %w[grisu core source_values big format enum libm regex pack context fiber].map { File.read(File.join(__dir__, "indus/rt/#{_1}.rb")) }.join("\n")
 
   # require_relative "x" / require "./x" splice the file in, once, where the call is (a
   # program is one compilation unit). require of a library name: a few are built in (set is
@@ -60,7 +60,9 @@ module Indus
   class RequireError < StandardError; end
 
   def self.expand_required_file(path, seen, native: nil, source: nil)
-    expand_requires(source || File.read(path), File.dirname(path), seen, file: path, native: native)
+    source ||= File.read(path)
+    check_native_require_globals(source) if native
+    expand_requires(source, File.dirname(path), seen, file: path, native: native)
   rescue RequireError => error
     raise RequireError, "#{File.basename(path)} -> #{error.message}"
   end
@@ -85,8 +87,12 @@ module Indus
       if node.is_a?(Prism::CallNode) && node.receiver.nil? && %i[require require_relative].include?(node.name)
         # Leave non-top-level loads in the AST. Lowering records a refusal
         # on their instruction, checked only after reachability is settled.
-        return if !statements.include?(node)
         args = node.arguments&.arguments
+        feature = args&.size == 1 && args.first.is_a?(Prism::StringNode) &&
+          node.name == :require && !node.block && native&.find_feature(args.first.unescaped)
+        # An empty adapter has no declaration or initialization actions to move.
+        # Its require identity still needs a runtime flag when conditionally loaded.
+        return if !statements.include?(node) && !(feature && empty_native_feature?(feature))
         unless args&.size == 1 && args.first.is_a?(Prism::StringNode) && !node.block
           raise RequireError, "line #{node.location.start_line}: #{node.name} needs one literal path"
         end
@@ -106,8 +112,54 @@ module Indus
     result.force_encoding(src.encoding)
   end
 
+  # Expand loads newly exposed by an already-declared namespace guard. Unknown
+  # conditions retain the ordinary runtime-load refusal; no branch is guessed.
+  def self.expand_closed_requires(src, seen, native)
+    loop do
+      ast = Prism.parse(src).value
+      opaque = native.class_contracts.select { |_, allocator| allocator.nil? }.keys
+      names = Namespaces.new(opaque_classes: opaque).index(ast)
+      replacements = ast.statements.body.filter_map do |node|
+        next unless node.is_a?(Prism::IfNode) && node.predicate.is_a?(Prism::DefinedNode) && names.definitely_defined_at?(node.predicate.value, [])
+        body = node.statements&.body || []
+        loads = body.grep(Prism::CallNode).select { !_1.receiver && %i[require require_relative].include?(_1.name) }
+        next if loads.empty?
+        raise RequireError, "guarded require_relative needs original file identity" if loads.any? { _1.name == :require_relative }
+        expanded = expand_requires(node.statements.location.slice, Dir.pwd, seen, native: native)
+        [node.location, expanded]
+      end
+      return src if replacements.empty?
+      result = src.b
+      replacements.reverse_each do |location, replacement|
+        result = result.byteslice(0, location.start_offset) + replacement.b + result.byteslice(location.end_offset..)
+      end
+      src = result.force_encoding(src.encoding)
+    end
+  end
+
+  def self.check_native_require_globals(source)
+    visit = ->(node) do
+      if node.class.name.start_with?("Prism::GlobalVariable") && node.name.to_s.start_with?("$__indus_empty_feature_")
+        raise RequireError, "native require identity globals are reserved"
+      end
+      node.compact_child_nodes.each { visit.call(_1) }
+    end
+    visit.call(Prism.parse(source).value)
+  end
+
+  def self.empty_native_feature?(feature)
+    ast = Prism.parse(feature.source)
+    ast.success? && ast.value.statements.body.empty? && !ast.data_loc
+  end
+
   def self.expand_require(rel, name, dir, seen, native: nil)
     if !rel && (feature = native&.find_feature(name))
+      if empty_native_feature?(feature)
+        identities = seen[:empty_native_features] ||= {}
+        identity = identities[feature.path] ||= identities.size
+        flag = "$__indus_empty_feature_#{identity}"
+        return "(if #{flag}; false; else; #{flag} = true; true; end)"
+      end
       return "false" if seen[feature.path]
       seen[feature.path] = true
       return "\n" + expand_required_file(feature.path, seen, native: native, source: feature.source) + "\ntrue\n"
@@ -127,10 +179,24 @@ module Indus
     "\n" + expand_required_file(path, seen, native: native) + "\ntrue\n"
   end
 
+  def self.check_refusal(instruction)
+    reason = instruction.load_refusal
+    return unless reason
+    if reason == :class_family_freeze
+      type = instruction.ty
+      return if type.is_a?(Array) && %i[arr hash].include?(type[0])
+      reason = "class-family bootstrap cannot prove freezing a value rather than a namespace"
+    end
+    raise RequireError, reason
+  end
+
   def self.compile(src, standalone: nil, file: nil, native: nil)
     raise Native::Error, "native calls support only in-process compilation" if native && standalone
     native&.seal
-    src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd, {}, file: file || "main.rb", native: native)
+    check_native_require_globals(src) if native
+    seen = {}
+    src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd, seen, file: file || "main.rb", native: native)
+    src = expand_closed_requires(src, seen, native) if native
     user_src = src
     src = PRELUDE_CORE + "\n" + src          # Float#to_s and friends, in Ruby
     src = PRELUDE_GC + "\n" + src if GC.enabled? # the collector rides along as Ruby
@@ -143,11 +209,13 @@ module Indus
     Types.standalone = standalone
     Types.run(funcs, lower.classes, lower)
     funcs = Passes.prune(funcs)
+    Types.validate_native(funcs, lower.classes)
+    native&.validate_allocations(funcs, lower.classes)
     if lower.eager_thread_used && funcs.any? { |f| f.name.to_s == "Fiber.current" }
       raise "Fibers with Thread.new require real thread-local execution contexts; not supported yet"
     end
     funcs.each do |f|
-      f.all.each { |i| raise RequireError, i.load_refusal if i.load_refusal }
+      f.all.each { check_refusal(_1) }
     end
     funcs.each { |f| raise f.unbound_yield if f.unbound_yield && f.name != :main }
     funcs.each { Passes.run(_1) unless ENV["NOPASS"] }
@@ -236,6 +304,7 @@ module Indus
       end
       break unless added
     end
+    Types.validate_native([f, *extra], unit.lower.classes)
     after = Types.snapshot
     # world-age, type edition: a slot the program typed and compiled against cannot change (dependents would need
     # recompiling). A slot never typed (nil: no code ever wrote it) may take a type now -- its only readers are new.
@@ -249,7 +318,8 @@ module Indus
     [f, *extra].each do |g|
       raise "context captures in runtime-compiled code need per-unit type maps" if g.all.any? { |i| i.op == :context_capture }
       raise Native::Error, "native calls unsupported in runtime method recompilation" if g.all.any? { |i| i.op == :native_call }
-      g.all.each { |i| raise RequireError, i.load_refusal if i.load_refusal }
+      raise Native::Error, "native allocation unsupported in runtime method recompilation" if g.all.any? { |i| i.op == :onew && i.args[0].native_origin }
+      g.all.each { check_refusal(_1) }
       Passes.run(g)
     end
     [f, *extra].each { Peephole.run(_1) unless ENV["NOPEEP"] }
@@ -262,7 +332,8 @@ module Indus
     asm.write_addr = Metal::LIBC["write"].to_i
     asm.mmap_addr = unit.asm.mmap_addr; asm.munmap_addr = unit.asm.munmap_addr; asm.libm = unit.asm.libm; asm.os = unit.asm.os
     asm.externs = unit.asm.labels.transform_values { base + _1 * 4 }
-    asm.instance_variable_set(:@globals, unit.globals) # same slots
+    asm.instance_variable_set(:@globals, unit.globals) # same slots, bounded by the running unit's reservation
+    asm.globals_capacity = unit.asm.globals_bytes
     f.name = :"#{old.name}@#{unit.seams.size}" # fresh label
     asm.label(:__text_base)
     $stderr.puts f.dump if ENV["DUMP"]

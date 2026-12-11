@@ -4,15 +4,26 @@ module Indus
   # Elaborate finite, standalone class-family loops into ordinary declarations.
   # No user Ruby is executed by the compiler. Captured Strings remain shared roots.
   class BootstrapClasses
-    attr_reader :classes
+    attr_reader :classes, :freeze_sites
 
-    def initialize
+    METAPROGRAMMING = %i[
+      define_method define_singleton_method class_eval module_eval class_exec module_exec
+      instance_eval instance_exec alias_method send public_send __send__ const_set remove_const autoload
+      __method__ __callee__
+    ].freeze
+
+    def initialize(opaque_classes: [], singleton_classes: [], reference_methods: {}, prelude_lines: 0)
+      @prelude_lines = prelude_lines
+      @opaque_classes = opaque_classes
+      @singleton_classes = singleton_classes.map(&:to_s)
+      @reference_methods = reference_methods
       @classes = {}
       @roots = []
       @declarations = {}
       @sites = {}
       @consumed = []
       @constants = []
+      @freeze_sites = []
     end
 
     def rewrite(node, &transform)
@@ -30,30 +41,102 @@ module Indus
       changes.empty? ? node : node.copy(**changes)
     end
 
+    def value_freeze?(node)
+      return false if node.block || node.arguments&.arguments&.any?
+      receiver = node.receiver
+      return true if receiver.is_a?(Prism::StringNode) || receiver.is_a?(Prism::ArrayNode) || receiver.is_a?(Prism::HashNode)
+      return true if @names.literal_container?(receiver, node)
+      return false unless receiver.is_a?(Prism::CallNode) && receiver.name == :join && !receiver.block &&
+        receiver.arguments&.arguments&.size == 1 && receiver.arguments.arguments.first.is_a?(Prism::StringNode)
+      array = receiver.receiver
+      if array.is_a?(Prism::ParenthesesNode) && array.body.is_a?(Prism::StatementsNode) && array.body.body.size == 1
+        array = array.body.body.first
+      end
+      if array.is_a?(Prism::CallNode) && array.name == :* && !array.block &&
+          array.arguments&.arguments&.size == 1 && array.arguments.arguments.first.is_a?(Prism::IntegerNode)
+        array = array.receiver
+      end
+      array.is_a?(Prism::ArrayNode) && array.elements.all? { _1.is_a?(Prism::StringNode) }
+    end
+
+    def unproved_operation(node)
+      return unless node.is_a?(Prism::Node)
+      if node.is_a?(Prism::CallNode)
+        return node if METAPROGRAMMING.include?(node.name) && !@names.literal_alias?(node)
+        # Variadic block calls need a resolved callee/block ABI. Do not lower
+        # an unknown splat as a scalar, even in a currently unused method.
+        return node if node.block && node.arguments&.arguments&.any? { _1.is_a?(Prism::SplatNode) }
+        owner = @names.namespace_identity(node.receiver) if node.receiver
+        return node if node.block && owner && @names.opaque_class?(owner)
+      end
+      node.compact_child_nodes.each do |child|
+        found = unproved_operation(child)
+        return found if found
+      end
+      nil
+    end
+
+    def deferred_body(node)
+      operation = unproved_operation(node.body) || unproved_operation(node.parameters)
+      return node unless operation
+      # Defining a method does not run its body or default arguments. Its
+      # receiver, however, is a declaration effect and must already be known.
+      receiver = node.receiver
+      unless receiver.nil? || receiver.is_a?(Prism::SelfNode) || @names.namespace_value?(receiver)
+        raise "class-family method declaration receiver is unproved"
+      end
+      owner = path(operation.receiver)
+      classification = owner ? "namespace/reflective receiver #{owner}" : "unresolved receiver"
+      message = "class-family unproved operation #{operation.name} (#{classification}) in #{node.name}"
+      body = Prism.parse("__compiler_unavailable(#{message.dump})").value.statements
+      node.copy(body: body)
+    end
+
     def expand(ast)
-      @names = Namespaces.new.index(ast)
+      @names = Namespaces.new(opaque_classes: @opaque_classes).index(ast)
       body = statements(ast.statements.body)
-      return ast if @classes.empty?
+      return ast if @classes.empty? && @reference_methods.empty?
       if !(@classes.keys & (@declarations.keys + @constants)).empty? || !(@declarations.keys & @constants).empty?
         raise "class-family constant defined elsewhere"
       end
+      # Validate only selected branches, but index the elaborated namespace
+      # nodes before inspecting their declarations. Never scan a folded-away
+      # compatibility branch as if its declaration effects could execute.
+      ast = ast.copy(statements: ast.statements.copy(body: @roots + body))
+      @names = Namespaces.new(opaque_classes: @opaque_classes).index(ast)
+      replacements = {}.compare_by_identity
       rewrite(ast) do |node|
         next node.copy if @consumed.include?(node)
-        raise "class-family external singleton mutation unsupported" if node.is_a?(Prism::SingletonClassNode)
-        if node.is_a?(Prism::ClassNode) && %i[Array String Class Module].include?(node.constant_path.name)
-          raise "class-family bootstrap cannot reopen core metaprogramming classes"
+        # These instance bodies cannot run: native allocations and unbound
+        # method extraction are refused by the imported-type boundary.
+        next node.copy if node.is_a?(Prism::DefNode) && @names.opaque_instance_method?(node)
+        if node.is_a?(Prism::SingletonClassNode) && !@names.opaque_singleton?(node)
+          # Registered native receivers may acquire ordinary Ruby singleton bodies.
+          # Only class-local self + receiverless declarations; no executable effects,
+          # arbitrary object eigenclasses, aliases, or mutation-hook exemption.
+          declarations = node.expression.is_a?(Prism::SelfNode) && @singleton_classes.include?(@names.singleton_owner(node)) &&
+            (node.body&.body || []).all? { _1.is_a?(Prism::DefNode) && _1.receiver.nil? && !%i[name to_s inspect superclass new].include?(_1.name) }
+          raise "class-family external singleton mutation unsupported: #{@names.singleton_owner(node)} (line #{node.location.start_line})" unless declarations
         end
-        if node.is_a?(Prism::CallNode) && %i[define_method define_singleton_method class_eval module_eval class_exec module_exec alias_method send public_send __send__].include?(node.name)
-          raise "class-family bootstrap cannot prove external metaprogramming"
+        if (node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)) &&
+            %w[Array String Class Module Hash Object BasicObject Kernel TrueClass FalseClass].include?(@names.header(node).first) && node.body&.body&.any?
+          raise "class-family bootstrap cannot reopen core metaprogramming classes: #{@names.header(node).first}"
         end
-        if node.is_a?(Prism::DefNode) && %w[Array String Class Module].include?(path(node.receiver))
+        if node.is_a?(Prism::CallNode) && METAPROGRAMMING.include?(node.name) && !@names.literal_alias?(node)
+          raise "class-family bootstrap cannot prove external metaprogramming: #{node.name} (line #{node.location.start_line})"
+        end
+        if node.is_a?(Prism::ClassNode) && @names.header(node).first == "Regexp" && node.location.start_line > @prelude_lines
+          raise "class-family constant predicates cannot coexist with Regexp mutation"
+        end
+        if node.is_a?(Prism::DefNode) && %w[Array String Class Module Regexp].include?(path(node.receiver))
           raise "class-family bootstrap cannot override core class methods"
         end
-        if node.is_a?(Prism::CallNode) && %w[Array String Class Module].include?(path(node.receiver)) && node.name != :new
-          raise "class-family bootstrap cannot prove core class mutation"
+        if node.is_a?(Prism::CallNode) && %w[Array String Class Module].include?(path(node.receiver)) && node.name != :new &&
+            !(node.name == :method_defined? && !node.block && node.arguments&.arguments&.size == 1 && node.arguments.arguments.first.is_a?(Prism::SymbolNode))
+          raise "class-family bootstrap cannot prove core class mutation: #{path(node.receiver)}.#{node.name} (line #{node.location.start_line})"
         end
-        if node.is_a?(Prism::DefNode) && (%i[inherited method_added const_added const_set define_method const_get const_defined? constants].include?(node.name) ||
-            node.receiver && %i[name to_s inspect superclass new].include?(node.name))
+        if node.is_a?(Prism::DefNode) && (%i[inherited method_added singleton_method_added singleton_method_removed singleton_method_undefined const_added const_set define_method const_get const_defined? constants].include?(node.name) ||
+            node.receiver && %i[name to_s inspect superclass new].include?(node.name) && !@names.opaque_constructor?(node))
           raise "class-family bootstrap does not support mutation hooks or overrides"
         end
         if node.is_a?(Prism::ConstantWriteNode) && %i[Array String Class Module].include?(node.name)
@@ -65,13 +148,24 @@ module Indus
             raise "class-family reflection before registration"
           end
         end
-        if node.is_a?(Prism::CallNode) && node.name == :freeze
-          raise "class-family bootstrap does not support freezing"
+        if node.is_a?(Prism::CallNode) && node.name == :freeze && !value_freeze?(node)
+          raise "class-family bootstrap does not support freezing namespaces" if !node.receiver || @names.namespace_value?(node.receiver)
+          raise "class-family freeze needs no arguments or block" if node.block || node.arguments&.arguments&.any?
+          @freeze_sites << node.location.start_offset
         end
-        node
+        # Validate the declaration above before deferring only execution. A
+        # surviving call to the replacement body is bottom-typed and refused;
+        # namespace mutation is never allowed to execute behind a snapshot.
+        if node.is_a?(Prism::DefNode)
+          replacement = deferred_body(node)
+          replacements[node] = replacement unless replacement.equal?(node)
+          replacement
+        else
+          node
+        end
       end
-      ast = ast.copy(statements: ast.statements.copy(body: @roots + body))
-      ast
+      body = rewrite(@roots + body) { |node| replacements.fetch(node, node) }
+      ast.copy(statements: ast.statements.copy(body: body))
     end
 
     def resolve(ast)
@@ -146,8 +240,84 @@ module Indus
       end
     end
 
+    def predicate_value(node, scopes)
+      return true if node.is_a?(Prism::TrueNode)
+      return false if node.is_a?(Prism::FalseNode) || node.is_a?(Prism::NilNode)
+      if node.is_a?(Prism::AndNode) || node.is_a?(Prism::OrNode)
+        left = predicate_value(node.left, scopes)
+        return nil if left.nil?
+        return left if node.is_a?(Prism::AndNode) ? !left : left
+        return predicate_value(node.right, scopes)
+      end
+      if node.is_a?(Prism::CallNode) && node.name == :match? && node.receiver.is_a?(Prism::RegularExpressionNode) && !node.block && node.arguments&.arguments&.size == 1
+        string = @names.literal_string_at(node.arguments.arguments.first, scopes)
+        pattern = node.receiver
+        if string&.ascii_only? && pattern.unescaped.ascii_only? && !pattern.extended? && !pattern.multi_line?
+          return Regexp.new(pattern.unescaped, pattern.ignore_case? ? Regexp::IGNORECASE : 0).match?(string)
+        end
+      end
+      if node.is_a?(Prism::CallNode) && node.name == :=~ && !node.block && node.arguments&.arguments&.size == 1
+        pattern = node.arguments.arguments.first
+        string = @names.literal_string_at(node.receiver, scopes, frozen: true)
+        if pattern.is_a?(Prism::RegularExpressionNode) && string&.ascii_only? && pattern.unescaped.ascii_only? &&
+            !pattern.extended? && !pattern.multi_line?
+          return Regexp.new(pattern.unescaped, pattern.ignore_case? ? Regexp::IGNORECASE : 0).match?(string)
+        end
+      end
+      if node.is_a?(Prism::CallNode) && node.name == :! && !node.block && !node.arguments &&
+          node.receiver.is_a?(Prism::CallNode) && %i[start_with? include? match?].include?(node.receiver.name)
+        value = predicate_value(node.receiver, scopes)
+        return !value unless value.nil? # these predicates return Boolean, whose core dispatch is sealed below
+      end
+      if node.is_a?(Prism::CallNode) && %i[include? start_with?].include?(node.name) && !node.block &&
+          node.arguments&.arguments&.size == 1
+        string = @names.literal_string_at(node.receiver, scopes, frozen: true)
+        key = node.arguments.arguments.first
+        if string && key.is_a?(Prism::StringNode)
+          return node.name == :include? ? string.include?(key.unescaped) : string.start_with?(key.unescaped)
+        end
+      end
+      return @names.defined_value(node.value, scopes) if node.is_a?(Prism::DefinedNode)
+      if node.is_a?(Prism::CallNode) && node.name == :const_defined? && !node.block &&
+          node.arguments&.arguments&.size == 1
+        key = node.arguments.arguments.first
+        if (key.is_a?(Prism::SymbolNode) || key.is_a?(Prism::StringNode)) && /\A[A-Z]\w*\z/.match?(key.unescaped)
+          owner = @names.lookup_at(node.receiver, scopes, node.location.start_offset)
+          return @names.constant_present_at?(owner, key.unescaped, node.location.start_offset) if owner
+        end
+      end
+      if node.is_a?(Prism::CallNode) && node.name == :method_defined? && !node.block && node.arguments&.arguments&.size == 1 && node.arguments.arguments.first.is_a?(Prism::SymbolNode)
+        owner = @names.lookup_at(node.receiver, scopes, node.location.start_offset)
+        methods = owner && @reference_methods[owner.to_sym]
+        return methods.include?(node.arguments.arguments.first.unescaped.to_sym) if methods
+      end
+      nil
+    end
+
+    def matching_predicate?(node)
+      node.is_a?(Prism::Node) && (node.is_a?(Prism::CallNode) && node.name == :=~ ||
+        node.compact_child_nodes.any? { matching_predicate?(_1) })
+    end
+
     def statements(nodes, namespace = nil, scopes = [])
       nodes.flat_map do |node|
+        if node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode)
+          value = predicate_value(node.predicate, scopes)
+          unless value.nil?
+            value = !value if node.is_a?(Prism::UnlessNode)
+            alternative = node.is_a?(Prism::UnlessNode) ? node.else_clause : node.subsequent
+            selected = value ? node.statements&.body || [] : alternative.is_a?(Prism::ElseNode) ? alternative.statements&.body || [] : [alternative].compact
+            effects = if matching_predicate?(node.predicate)
+              # =~ updates match globals even when its truth value is known.
+              # Keep an empty runtime conditional at the declaration position.
+              [node.is_a?(Prism::UnlessNode) ? node.copy(statements: nil, else_clause: nil) :
+                node.copy(statements: nil, subsequent: nil)]
+            else
+              []
+            end
+            next effects + statements(selected, namespace, scopes)
+          end
+        end
         if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
           name, outer = @names.header(node)
           @declarations[name] = node

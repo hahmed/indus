@@ -1,0 +1,6 @@
+p({a: [1, 2]}.flatten(0))
+p({a: [1, 2]}.flatten(1))
+p({a: [1, 2]}.flatten(2))
+p([[1, [2]]].flatten(0))
+p([[1, [2]]].flatten(1))
+p([[1, [2]]].flatten(2))

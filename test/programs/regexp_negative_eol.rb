@@ -1,0 +1,6 @@
+puts "abcd".gsub(/.(?!$)/, '\&.')
+puts "abcd\nefgh".gsub(/.{4}(?!$)/, '\&:')
+puts "a\nbc".scan(/.(?!$)/).join(",")
+puts "".match?(/(?!$)/)
+puts "a".match?(/a(?!$)|a$/)
+puts "a\n".match?(/a(?!$)|a$/)

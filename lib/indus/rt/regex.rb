@@ -23,6 +23,8 @@ REGEX_OP_EOSNL = 13
 REGEX_OP_BACKREF = 14
 REGEX_OP_MARK = 15          # mark slot: remember pos at a loop's entry
 REGEX_OP_JMP_PROGRESS = 16  # jmp_progress off slot: back to the loop only if pos moved since the mark
+REGEX_OP_NOT_CLASS = 17     # negative character-class assertion, without consuming input
+REGEX_OP_NOT_EOL = 18       # (?!$): neither end-of-input nor before a newline
 
 def __re_word_byte(b) = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
 
@@ -87,6 +89,17 @@ def __re_try(prog, s, start, caps, ncap)
       else
         ok = false
       end
+    elsif op == REGEX_OP_NOT_CLASS
+      if pos < len
+        npc = __re_class_match(prog, pc, __byte_at(s, pos), hit)
+        if hit[0]
+          ok = false
+        else
+          pc = npc
+        end
+      else
+        pc = pc + 3 + prog[pc + 1] * 2
+      end
     elsif op == REGEX_OP_SPLIT
       # push the second alternative, follow the first
       stack_pc.push(pc + prog[pc + 2])
@@ -119,6 +132,8 @@ def __re_try(prog, s, start, caps, ncap)
       if pos == 0 || __byte_at(s, pos - 1) == 10 then pc = pc + 1 else ok = false end
     elsif op == REGEX_OP_EOL
       if pos == len || __byte_at(s, pos) == 10 then pc = pc + 1 else ok = false end
+    elsif op == REGEX_OP_NOT_EOL
+      if pos < len && __byte_at(s, pos) != 10 then pc = pc + 1 else ok = false end
     elsif op == REGEX_OP_BOS
       if pos == 0 then pc = pc + 1 else ok = false end
     elsif op == REGEX_OP_EOS
@@ -202,7 +217,11 @@ end
 def __re_index(prog, ncap, s)
   caps = __re_caps(ncap)
   at = __re_search(prog, s, 0, caps, ncap)
-  return nil if at < 0
+  if at < 0
+    $__re_last_caps = nil
+    $__re_last_str = nil
+    return nil
+  end
   $__re_last_caps = caps
   $__re_last_str = s
   at
@@ -272,15 +291,15 @@ def __re_scan_groups(prog, ncap, s)
   out
 end
 
-# the replacement with \1..\9 and \0 expanded
+# the replacement with \1..\9 and the whole-match forms \0 / \& expanded
 def __re_expand(rep, s, caps, ncap)
   return rep unless rep.include?("\\")
   out = +""
   i = 0
   while i < rep.length
     c = rep[i]
-    if c == "\\" && i + 1 < rep.length && rep[i + 1] >= "0" && rep[i + 1] <= "9"
-      g = rep[i + 1].ord - 48
+    if c == "\\" && i + 1 < rep.length && (rep[i + 1] == "&" || rep[i + 1] >= "0" && rep[i + 1] <= "9")
+      g = rep[i + 1] == "&" ? 0 : rep[i + 1].ord - 48
       if g * 2 + 1 < ncap && caps[g * 2] >= 0
         out << s[caps[g * 2], caps[g * 2 + 1] - caps[g * 2]]
       end

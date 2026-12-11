@@ -39,3 +39,39 @@ int32_t indus_invalid_frees(void) { return invalid_frees; }
 void indus_tick(void) { ++ticks; }
 int32_t indus_ticks(void) { return ticks; }
 size_t indus_word(size_t word) { return word; }
+
+/* Test-only arena: members are C-owned until exactly one root teardown. */
+struct fixture_member { struct fixture_member *next; size_t value; };
+struct fixture_arena { struct fixture_member *members; };
+static int arena_members, arena_releases;
+void *indus_arena_new(void) {
+    arena_members = arena_releases = 0;
+    return calloc(1, sizeof(struct fixture_arena));
+}
+void *indus_arena_member(void *pointer) {
+    struct fixture_arena *arena = pointer;
+    if (!arena) return NULL;
+    struct fixture_member *member = calloc(1, sizeof(*member));
+    if (!member) return NULL;
+    member->next = arena->members;
+    arena->members = member;
+    ++arena_members;
+    return member;
+}
+void *indus_null_member(void *pointer) { (void)pointer; return NULL; }
+void indus_arena_free(void *pointer) {
+    struct fixture_arena *arena = pointer;
+    if (!arena) return;
+    while (arena->members) {
+        struct fixture_member *member = arena->members;
+        arena->members = member->next;
+        free(member);
+        --arena_members;
+    }
+    free(arena);
+    ++arena_releases;
+}
+void indus_member_set(void *pointer, size_t value) { ((struct fixture_member *)pointer)->value = value; }
+size_t indus_member_get(void *pointer) { return ((struct fixture_member *)pointer)->value; }
+int32_t indus_arena_members(void) { return arena_members; }
+int32_t indus_arena_releases(void) { return arena_releases; }

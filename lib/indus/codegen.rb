@@ -55,8 +55,9 @@ module Indus
       end
       used.each_slice(2).with_index { |(a, b), i| @asm.stp(a, b, 16 + i * 16) }
       fused.each_slice(2).with_index { |(a, b), i| @asm.fstp(a, b, fsave + i * 16) }
-      if f.name == :main # heap base arrives in x0: globals in the first 4K, bump pointer after
-        @asm.mov(Asm::GBASE, 0); @asm.addi(Asm::HEAP, 0, 4096)
+      if f.name == :main # heap base arrives in x0; globals extent is finalized after codegen
+        @asm.mov(Asm::GBASE, 0)
+        @asm.ldr_lit(16, @asm.globals_size_literal); @asm.add(Asm::HEAP, 0, 16)
         # [x27] = write(2): libc in-process, our syscall stub standalone
         @asm.write_addr ? @asm.mov_imm(16, @asm.write_addr) : @asm.adr(16, :__write)
         @asm.str_off(16, Asm::GBASE, 0)
@@ -683,7 +684,15 @@ module Indus
           @asm.mov(0, reg(i.args[0], 0)); @asm.bl(kt == :str || kt == :dyn ? :rt_hash_keys : :rt_hash_keys_w); @asm.mov(d, 0)
         when :ssub
           @asm.mov(1, reg(i.args[1], 1)); @asm.mov(2, reg(i.args[2], 2)); @asm.mov(0, reg(i.args[0], 0))
-          @asm.bl(i.single ? :rt_str_at : :rt_str_sub); @asm.mov(d, 0) # s[i]: nil at i == len (rt_str_sub gives "" there)
+          if !i.single && !(i.args[2].op == :const && i.args[2].args[0] >= 0)
+            missing = @asm.uniq; done = @asm.uniq
+            @asm.cmpi(2, 0); @asm.bcond(:lt, missing)
+            @asm.bl(:rt_str_sub); @asm.b(done)
+            @asm.label(missing); @asm.mov_imm(0, 0); @asm.label(done)
+          else
+            @asm.bl(i.single ? :rt_str_at : :rt_str_sub)
+          end
+          @asm.mov(d, 0) # s[i]: nil at i == len; s[i, negative_length]: nil
         when :puts_bool
           @asm.str_data(:__true, "true"); @asm.str_data(:__false, "false")
           f_ = @asm.uniq; dn = @asm.uniq

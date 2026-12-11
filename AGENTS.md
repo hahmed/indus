@@ -21,6 +21,25 @@ compile without giving the speed back.
 - Measure the ceiling before building the thing (the 1 GB heap run cancelled the
   generational GC). A pass that pays nothing is deleted with its finding written down.
 
+## Working style and direction
+- Optimize for major end-to-end milestones: unchanged applications and original extension
+  computation. Dive into details to earn those milestones, not to grow an endless microfix queue.
+- Reason from first principles. Learn from other runtimes without copying their constraints;
+  remove work using proven types/lifetimes. Closer to the metal means fewer unnecessary layers,
+  not assembly for its own sake. Keep boundary costs local; measure before generalizing.
+- Load `ruby-style` for Ruby changes and `unix-review` for diffs/design decisions. For Rails work,
+  also apply `rails-source-practices` and relevant `layered-rails` guidance. Read their source
+  references as required. Prefer idiomatic Ruby, small interfaces and earned abstractions;
+  do not transplant Rails patterns into the compiler mechanically.
+- State invariants, trace actual callers and ownership, propose the smallest correct change.
+  Separate source inspection, host models, generated execution and full application evidence.
+  Report incomplete/time-out gates honestly; retract disproven diagnoses promptly.
+- Parallelize independent implementation/review/test obligations, not duplicate designs.
+  Keep one integration owner per tree; preserve WIP and immutable candidate versions.
+- Give strategic check-ins: what capability works, exact evidence, limits, next decisive gate.
+  No invented coverage percentages or performance claims. Stop/checkpoint when asked;
+  do not restart workers automatically. No commits, merges or pushes without authorization.
+
 ## Before every commit
 ```
 test/check                    # test/programs, plain + INDUS_HEAP_MB=2

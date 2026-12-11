@@ -6,6 +6,7 @@ module Indus
   # live local at the header; `if` makes a phi per local that differs at the
   # merge. Trivial phis are removed afterwards.
   class Lower
+    class UnprovenYield < RuntimeError; end
     CMP = { :== => :eq, :!= => :ne, :< => :lt, :<= => :le, :> => :gt, :>= => :ge }
     BUILTIN_CLASS_NODE = { int: [Prism::IntegerNode], float: [Prism::FloatNode], str: [Prism::StringNode, Prism::InterpolatedStringNode], array: [Prism::ArrayNode], hash: [Prism::HashNode],
                            range: [Prism::RangeNode], sym: [Prism::SymbolNode], bool: [Prism::TrueNode, Prism::FalseNode], nil: [Prism::NilNode] }.freeze
@@ -14,6 +15,16 @@ module Indus
     attr_reader :classes, :syms, :funcs, :eager_thread_used
     attr_reader :user_family_defs # `class String; def dup ... end` bodies, as __str_dup etc.
     def object_def_names = @object_defs&.map(&:name)
+    # Only the original prelude's Big helpers use Arrays as private limb storage.
+    # A user definition with the same name must retain ordinary Ruby identity.
+    def prelude_function?(f)
+      d = @defs_by_func[f]
+      !!(d && d.send(:source).equal?(@ast.send(:source)) && d.location.end_line <= (Lower.prelude_lines || 0))
+    end
+
+    def big_limb_function?(f)
+      f.name.to_s.start_with?("__big_") && prelude_function?(f)
+    end
     # a prelude function's trailing optional parameters: their literal default values (Integer / nil),
     # so a routed call with fewer arguments can be completed at the type level
     def optional_defaults(f)
@@ -26,7 +37,13 @@ module Indus
 
     attr_accessor :native_registry
 
-    def initialize(src) = (@ast, @funcs, @classes, @consts = Lower.normalize(Prism.parse(src).value), {}, {}, {})
+    def initialize(src)
+      @ast, @funcs, @classes, @consts = Lower.normalize(Prism.parse(src).value), {}, {}, {}
+      numeric = Klass.new(:Numeric)
+      numeric.id = 1
+      numeric.mixins = [:Comparable]
+      @classes[:Numeric] = numeric
+    end
 
     # `def m ... rescue ... end` is a def whose body is a begin: give it the statements body
     # every def site expects, so one shape reaches the lowering
@@ -150,6 +167,7 @@ module Indus
     def self.normalize(node)
       return node.map { normalize(_1) } if node.is_a?(Array)
       return node unless node.is_a?(Prism::Node)
+      return normalize(node.value) if node.is_a?(Prism::ImplicitNode) # { key: } uses Prism's resolved local/method read
       if (node.is_a?(Prism::DefNode) || node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)) && node.body.is_a?(Prism::BeginNode)
         node = node.copy(body: Prism::StatementsNode.new(node.send(:source), 0, node.body.location, 0, [node.body])) # `do ... rescue ... end`: a statements body holding the begin
       end
@@ -197,14 +215,19 @@ module Indus
       else
         body = @ast.statements.body
       end
-      families = BootstrapClasses.new
+      opaque_classes = (native_registry&.class_contracts || {}).select { |_, allocator| allocator.nil? }.keys
+      families = BootstrapClasses.new(opaque_classes: opaque_classes, singleton_classes: (native_registry&.class_contracts || {}).keys, reference_methods: native_registry&.reference_methods || {}, prelude_lines: Lower.prelude_lines || 0)
       @ast = families.expand(@ast)
-      namespaces = Namespaces.new.index(@ast)
+      @family_freeze_sites = families.freeze_sites
+      namespaces = Namespaces.new(opaque_classes: opaque_classes, managed_constants: native_registry&.managed_consts || []).index(@ast)
       deprecations = Deprecations.new(namespaces)
       @ast = deprecations.run(@ast)
       @deprecation_markers = deprecations.markers
+      namespaces = Namespaces.new(opaque_classes: opaque_classes, managed_constants: native_registry&.managed_consts || []).index(@ast)
       @ast = namespaces.normalize(@ast)
       @ast = families.resolve(@ast)
+      @native_deferred_defs = {}.compare_by_identity
+      @ast = inject_deferred_method_metadata(@ast)
       body = @ast.statements.body
       # A = Class.new(Base) { ... } / A = Module.new { } at the top level: the same as `class A < Base ... end`.
       # mod = Module.new { } in a local likewise: an anonymous module named after the local (`__anon_mod`), and
@@ -273,9 +296,20 @@ module Indus
       mods += nested_mods
       # a module's instance methods: `include M` in a class body compiles them as that class's own
       # (one copy per including class -- typed for that class, like everything else here)
-      @module_defs = mods.to_h { |m| [m.constant_path.name, (m.body&.body || []).grep(Prism::DefNode).reject { _1.receiver.is_a?(Prism::SelfNode) }] }
-      # `include M` inside a module body: M's defs are part of this module (transitively; the include statement itself is then done)
-      mod_includes = mods.to_h { |m| [m.constant_path.name, (m.body&.body || []).select { |st| st.is_a?(Prism::CallNode) && st.name == :include && st.receiver.nil? && st.arguments }.flat_map { |st| st.arguments.arguments.filter_map { _1.is_a?(Prism::ConstantReadNode) ? _1.name : nil } }] }
+      @module_defs = {}
+      mod_includes = {}
+      mods.sort_by { _1.location.start_offset }.each do |m|
+        name = m.constant_path.name
+        stmts = m.body&.body || []
+        (@module_defs[name] ||= []).concat(stmts.grep(Prism::DefNode).reject { _1.receiver.is_a?(Prism::SelfNode) })
+        # Reopening adds methods and includes; it does not replace the module's inventory.
+        # `include M` inside a module body contributes M's defs transitively.
+        (mod_includes[name] ||= []).concat(stmts.select { |st|
+          st.is_a?(Prism::CallNode) && st.name == :include && st.receiver.nil? && st.arguments
+        }.flat_map { |st| st.arguments.arguments.filter_map { _1.is_a?(Prism::ConstantReadNode) ? _1.name : nil } })
+      end
+      # Replacing a definition in the SAME module does not create a super target.
+      @module_defs.transform_values! { |ds| ds.to_h { |d| [d.name, d] }.values }
       resolve_mod = ->(name, seen) { seen[name] ? [] : (seen[name] = true; (mod_includes[name] || []).flat_map { |inc| resolve_mod.(inc, seen) } + (@module_defs[name] || [])) }
       @def_module = {} # DefNode -> the module whose body holds it (its cref for constant lookup, wherever it is mixed in)
       @module_defs.each { |name, ds| ds.each { |d| @def_module[d] ||= name } }
@@ -321,6 +355,9 @@ module Indus
       cdefs = (body.grep(Prism::ClassNode) + mod_classes + nested).uniq # (nested was added above; the re-opening synthesised here is new)
       # a class opened several times (class A; ...; end ... class A; ...; end) is one class: the bodies
       # concatenated in order, the superclass from whichever body names it. (Whole program: every body is known.)
+      if cdefs.any? { %i[Rational IndusSourceValue].include?(_1.constant_path.name) && (!_1.send(:source).equal?(@ast.send(:source)) || _1.location.end_line > (Lower.prelude_lines || 0)) }
+        raise "canonical Rational reopening unsupported"
+      end
       by_name = {}
       @redefine_markers = {} # a later re-opening's ClassNode -> [class, [method names it redefines]]: a slot write at its program position
       cdefs = cdefs.each_with_object([]) do |c, out|
@@ -413,6 +450,26 @@ module Indus
           end
         end
       end
+      # A native class's named singleton visibility changes are retained as
+      # operation refusals until singleton dispatch enforces visibility. Merely
+      # loading the definitions is supported; invoking/reflection is not.
+      @native_singleton_visibility = {}
+      (cdefs + mods).each do |declaration|
+        owner = declaration.constant_path.name
+        next unless native_registry&.class_contracts&.key?(owner)
+        nodes = declaration.body&.body || []
+        changes = nodes.select { _1.is_a?(Prism::CallNode) && _1.name == :private_class_method }
+        nodes.grep(Prism::SingletonClassNode).each do |singleton|
+          changes.concat((singleton.body&.body || []).select { _1.is_a?(Prism::CallNode) && _1.name == :private })
+        end
+        changes.each do |change|
+          names = change.arguments&.arguments || []
+          unless change.receiver.nil? && !change.block && names.any? && names.all? { _1.is_a?(Prism::SymbolNode) }
+            raise "native singleton visibility needs literal method names"
+          end
+          names.each { |name| @native_singleton_visibility[[owner, name.unescaped.to_sym]] = true }
+        end
+      end
       # class << self ... end: defs inside are class methods; attr_accessor inside reads/writes the class object's ivars
       (cdefs + mods).each do |c|
         (c.body&.body || []).grep(Prism::SingletonClassNode).each do |sc|
@@ -420,6 +477,23 @@ module Indus
           (sc.body&.body || []).each do |st|
             case st
             when Prism::DefNode then sdefs << [c.constant_path.name, st]
+            when Prism::AliasMethodNode
+              names = [st.new_name, st.old_name]
+              raise "singleton alias needs literal names" unless names.all? { _1.is_a?(Prism::SymbolNode) }
+              nn, on = names.map { _1.unescaped.to_sym }
+              prior = sc.body.body.take_while { !_1.equal?(st) }
+              if prior.any? { |node| node.is_a?(Prism::CallNode) && %i[private protected private_class_method].include?(node.name) }
+                raise "singleton alias with visibility changes unsupported"
+              end
+              source = prior.reverse.find { |node| node.is_a?(Prism::DefNode) && node.name == on }
+              raise "singleton alias #{nn}: needs an earlier local definition of #{on}" unless source
+              unsafe = lambda do |node|
+                next false unless node.is_a?(Prism::Node)
+                node.is_a?(Prism::SuperNode) || node.is_a?(Prism::ForwardingSuperNode) ||
+                  node.is_a?(Prism::CallNode) && %i[__method__ __callee__].include?(node.name) || node.compact_child_nodes.any? { unsafe.call(_1) }
+              end
+              raise "singleton alias with super or method reflection unsupported" if unsafe.call(source)
+              sdefs << [c.constant_path.name, source.copy(name: nn)]
             when Prism::CallNode
               if st.name == :alias_method && st.arguments&.arguments&.size == 2 # alias_method :new, :old on the class object: a second def with the old body
                 nn, on = st.arguments.arguments.map { _1.unescaped.to_sym }
@@ -487,15 +561,19 @@ module Indus
       # "Child::PREFIX"); bare X inside a class resolves lexically through the ancestors (see const_owner)
       @top_consts = body.grep(Prism::ConstantWriteNode).map(&:name) # the program's top-level constants
       @class_const_owners = Hash.new { |h, k| h[k] = [] } # const name -> classes (and modules) that define it
+      (native_registry&.managed_consts || []).each { @class_const_owners[_1.name] << _1.owner }
       @mod_const_owners.each { |x, owners| @class_const_owners[x].concat(owners) }
       cdefs.each { |c| (c.body&.body || []).grep(Prism::ConstantWriteNode).each { |w| @class_const_owners[w.name] << c.constant_path.name } }
       (@singleton_consts || []).each { |(cn, w)| @class_const_owners[w.name] << cn } # `class << self; X = v`: X is the class's for lookup purposes
       class_consts = cdefs.flat_map { |c| (c.body&.body || []).grep(Prism::ConstantWriteNode).map { |w| w.copy(name: :"#{c.constant_path.name}::#{w.name}") } + (c.body&.body || []).grep(Prism::ClassVariableWriteNode) } + (@singleton_consts || []).map { |(cn, w)| w.copy(name: :"#{cn}::#{w.name}") } # @@x = v in a class body: run first, like a constant
       # Name = Struct.new(:a, :b) defines a class with accessors and an initialize
       structs = body.select { |st| st.is_a?(Prism::ConstantWriteNode) && struct_new?(st.value) }
-      @lazy = {}; @defs_by_func = {} # prelude functions (__name): lowered on first demand, see `demand`
+      @lazy = {}; @lazy_owners = {}; @defs_by_func = {} # bodies lowered on first demand; declarations remain eager
       @def_versions = {} # DefNode (a later definition) -> [primary Func, version Func]: its site writes the slot
       defs.each do |d|
+        if (d.name.to_s.start_with?("__source_") || native_registry&.source_values? && d.name == :__str_encoding || d.name == :__native_fatal_unavailable) && (!d.send(:source).equal?(@ast.send(:source)) || d.location.end_line > (Lower.prelude_lines || 0))
+          raise "source value helper replacement unsupported"
+        end
         next if yields?(d) && !d.parameters&.block # a yielder without &blk inlines at its call sites
         ps = d.parameters
         if (prev = @funcs[d.name]) && !d.name.to_s.start_with?("__") # `def f` again at the top level: a version behind f's slot
@@ -531,7 +609,21 @@ module Indus
       # Declarations are indexed early; their initializer effects still belong at
       # their source positions, not before the program's first statement.
       positioned.concat((class_consts + mod_consts).map { |st| [st.location.start_offset, st] })
+      @class_effects = {}.compare_by_identity
+      cdefs.each do |declaration|
+        (declaration.body&.body || []).each do |statement|
+          next unless runtime_class_effect?(statement)
+          callbacks = %i[inherited method_added singleton_method_added const_added included extended prepended]
+          if sdefs.any? { |_, definition| callbacks.include?(definition.name) && !@structural_hooks&.include?(definition) }
+            raise "runtime class body effects with declaration hooks unsupported"
+          end
+          @class_effects[statement] = true
+          positioned << [statement.location.start_offset, [:class_effect, declaration.constant_path.name, statement]]
+        end
+      end
       top = positioned.sort_by.with_index { |(offset, _), order| [offset, order] }.map(&:last)
+      @literal_regex_actions = positioned
+      @literal_regex_constants = (body.grep(Prism::ConstantWriteNode) + class_consts + mod_consts).grep(Prism::ConstantWriteNode).group_by(&:name).select { |_, nodes| nodes.size == 1 }.transform_values(&:first)
       @mod_ivars = mod_ivars
       # methods that take a block (contain yield) are inlined at call sites with a literal block;
       # they still get compiled as functions for block-less callers
@@ -555,6 +647,8 @@ module Indus
         f = @funcs[:"#{owner}.#{d.name}"] = Func.new(:"#{owner}.#{d.name}", def_param_names(d).size)
         f.rest = true if ps&.rest.is_a?(Prism::RestParameterNode)
         @defs_by_func[f] = d
+        @lazy[f.name] = d
+        @lazy_owners[f.name] = owner
       end
       methods = [] # [klass, def, func]
       @nested_defs = [] # [enclosing class name or nil, DefNode] found below the hoisted positions
@@ -611,9 +705,36 @@ module Indus
       # its top-level subclass (for example Thread::Mutex and scheduled locks).
       cdefs = cdefs.sort_by { _1.location.start_offset }
       cdefs.each do |c|
-        sup = c.superclass && @classes.fetch(c.superclass.name) { raise "superclass #{c.superclass.name} must be defined first" }
+        sup = c.superclass && @classes.fetch(c.superclass.name) do
+          contracts = native_registry&.class_contracts || {}
+          if contracts.key?(c.constant_path.name) && contracts[c.constant_path.name].nil? && %i[String Array Hash].include?(c.superclass.name)
+            (@native_value_bases ||= {})[c.superclass.name] ||= Klass.new(c.superclass.name, @classes[:Object])
+          else
+            raise "superclass #{c.superclass.name} must be defined first for #{c.constant_path.name}"
+          end
+        end
         k = @classes[c.constant_path.name] = Klass.new(c.constant_path.name, sup)
         k.id = @classes.size
+        if k.name == :Rational
+          unless c.send(:source).equal?(@ast.send(:source)) && c.location.end_line <= (Lower.prelude_lines || 0)
+            raise "canonical Rational reopening unsupported"
+          end
+          k.immutable = k.internal_allocation = true
+          k.internal_ivars = [:@num, :@den]
+          k.ivar(:@num); k.ivar(:@den)
+        elsif k.name == :IndusSourceValue
+          k.internal_allocation = true
+          k.internal_ivars = [:@string, :@array, :@encoding, :@frozen_value]
+        elsif k.name == :Time
+          k.allocation_refusal = "Time native payload allocation unsupported"
+        end
+        if (allocator = native_registry&.unavailable_allocators&.find { _1.owner == k.name })
+          k.allocation_refusal = "#{k.name} native allocator #{allocator.source_function} execution unavailable"
+        end
+        contracts = native_registry&.class_contracts || {}
+        if contracts.key?(k.name)
+          k.native_origin, k.native_allocator = k.name, contracts[k.name]
+        end
         k.add_native_words(native_registry&.word_layouts&.fetch(k.name, []) || [])
         # every @ivar this class body writes, registered now: a subclass declared below copies
         # the parent's layout at declaration, before the parent's methods are lowered
@@ -632,6 +753,7 @@ module Indus
         end
         register_class_body(k, (c.body&.body || []) + readers + growers, methods)
       end
+      @classes[:Numeric].superclass = @classes[:Object]
       # a class reflecting on its ivars with a name computed at run time (instance_variable_get(iv), instance_variable_set("@#{k}", v)):
       # every field is dyn-typed and the class gets a run-time name table (symbol id -> field index). Its fields: the ones its
       # bodies name, every keyword key in the program (the `**attrs` idiom), and four spare slots for anything else.
@@ -715,11 +837,16 @@ module Indus
           f = @funcs.delete(:"#{owner}.#{d.name}"); @defs_by_func.delete(f); (@macro_defs ||= {})[:"#{owner}.#{d.name}"] = d
           next
         end
-        @owner = owner
-        lower_body(@funcs[:"#{owner}.#{d.name}"], def_param_names(d), d.body&.body || [])
-        @owner = nil
+        # The signature and declaration are registered above; only actual
+        # calls demand this body (under its defining singleton owner).
       end
       methods.each do |k, d, f, names, body, ct|
+        if k.native_origin && !k.native_allocator
+          names ||= [:self, *def_param_names(d)]
+          refusal = Prism.parse("__compiler_unavailable(#{"native instance unavailable: #{k.name}".dump})").value.statements.body
+          lower_body(f, names, refusal, k)
+          next
+        end
         if d
           names = [:self, *def_param_names(d)]
           lower_body(f, names, d.body&.body || [], k)
@@ -755,7 +882,11 @@ module Indus
     def demand(name)
       f = @funcs.fetch(name) { raise "unknown prelude function #{name}" }
       if (d = @lazy&.delete(name))
-        nested { lower_body(f, def_param_names(d), d.body&.body || []) }
+        owner = @lazy_owners&.delete(name)
+        nested do
+          @owner = owner if owner
+          lower_body(f, def_param_names(d), d.body&.body || [])
+        end
         prune(f)
         (@lowered_late ||= []) << f
       end
@@ -975,6 +1106,8 @@ module Indus
       args.each { |a| raise "a Hash with a default (Hash.new(v) / Hash.new { }) passed as an argument: the default belongs to its home; not supported" if hash_default_of(a) }
     end
 
+    class UnprovedCallShape < RuntimeError; end
+
     def object_args(n, args, klass, recv = nil)
       check_default_hash_args(args)
       # the receiver's class unknown: candidates are user classes (the library's own classes -- MatchData, Set, exceptions --
@@ -992,7 +1125,7 @@ module Indus
       return args.map { expr(_1) } unless needs
       raise "#{n.name}: a default that reads self needs the receiver evaluated first" if klass.nil? && recv.nil? && cands.any? { |f| @defs_by_func[f].parameters.then { |ps| (ps.optionals + ps.keywords).any? { |o| o.respond_to?(:value) && o.value && !o.value.is_a?(Prism::IntegerNode) && !o.value.is_a?(Prism::StringNode) && !o.value.is_a?(Prism::NilNode) && !o.value.is_a?(Prism::TrueNode) && !o.value.is_a?(Prism::FalseNode) && !o.value.is_a?(Prism::FloatNode) && !o.value.is_a?(Prism::SymbolNode) && !o.value.is_a?(Prism::ArrayNode) && !o.value.is_a?(Prism::HashNode) } } }
       shapes = cands.map { |f| @defs_by_func[f].parameters&.slice.to_s }.uniq
-      raise "#{n.name}: methods differ in parameter shape across classes; call with every argument spelled out" if shapes.size != 1
+      raise UnprovedCallShape, "#{n.name}: methods differ in parameter shape across classes; call with every argument spelled out" if shapes.size != 1
       method_args(cands[0], args, recv)
     end
 
@@ -1038,7 +1171,9 @@ module Indus
       elsif f.rest
         return vals
       end
-      vals = fill_defaults(f, vals, kw) if (vals.size + skip < f.params.size || kw) && @defs_by_func[f]
+      # Packing *rest pads omitted fixed optionals with nil placeholders even
+      # when the resulting vector already has the full parameter count.
+      vals = fill_defaults(f, vals, kw) if (vals.size + skip < f.params.size || kw || vals.any?(&:nil?)) && @defs_by_func[f]
       vals
     end
 
@@ -1047,7 +1182,7 @@ module Indus
 
     # the type a constant names, for refinement
     def kind_for(cname)
-      { Integer: :int, Float: :float, String: :str, Array: [:arr, :dyn], Hash: [:hash, :dyn, :dyn], Symbol: :sym }.fetch(cname) { @classes[cname] ? cname : raise("is_a?(#{cname}): unknown class") }
+      { Integer: :int, Float: :float, String: :str, Array: [:arr, :dyn], Hash: [:hash, :dyn, :dyn], Symbol: :sym, NilClass: :nil }.fetch(cname) { @classes[cname] ? cname : raise("is_a?(#{cname}): unknown class") }
     end
 
     attr_reader :modules
@@ -1106,7 +1241,7 @@ module Indus
         rescues = []
         r = n.rescue_clause
         while r
-          classes = r.exceptions.map { |c| exception_class_name(c) || raise("rescue needs a class name") }
+          classes = r.exceptions.map { |c| exception_class_name(c) || raise("rescue needs a class name in #{@f.name}: #{c.slice}") }
           classes = [:StandardError] if classes.empty?
           rescues << [classes, r.reference, r.statements&.body || []]; r = r.subsequent
         end
@@ -1177,6 +1312,19 @@ module Indus
 
 
     # a class body's statements, registered into k: defs, mixins, attr_* and friends
+    def runtime_class_effect?(node)
+      return false unless node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode) || node.is_a?(Prism::CallNode) && node.receiver
+      forbidden = lambda do |part|
+        next false unless part.is_a?(Prism::Node)
+        part.is_a?(Prism::DefNode) || part.is_a?(Prism::ClassNode) || part.is_a?(Prism::ModuleNode) || part.is_a?(Prism::ConstantWriteNode) ||
+          part.is_a?(Prism::AliasMethodNode) || part.is_a?(Prism::BlockNode) || part.is_a?(Prism::LambdaNode) ||
+          part.class.name.match?(/(?:LocalVariable|InstanceVariable|ClassVariable)/) ||
+          part.is_a?(Prism::CallNode) && %i[eval instance_eval instance_exec class_eval class_exec module_eval module_exec define_method define_singleton_method include extend prepend].include?(part.name) ||
+          part.compact_child_nodes.any? { forbidden.call(_1) }
+      end
+      !forbidden.call(node)
+    end
+
     def register_class_body(k, stmts, methods)
       stmts = stmts.flat_map do |st| # `private def x = 1`: the def, then `private :x`
         if st.is_a?(Prism::CallNode) && %i[private public protected module_function].include?(st.name) && st.receiver.nil? && st.arguments&.arguments&.size == 1 && st.arguments.arguments[0].is_a?(Prism::DefNode)
@@ -1201,10 +1349,23 @@ module Indus
       end
       (k.mixins ||= []).concat(included + prepended)
       mixed_in, prepended_defs = included.flat_map(&mod_defs), prepended.flat_map(&mod_defs)
+      if native_registry&.arena_class?(k.name) && (parent = k.superclass) && parent.native_origin && !parent.native_allocator
+        # The opaque base cannot be a receiver. Compile its inherited Ruby mixin
+        # protocol for this explicitly allocated arena receiver, keeping native
+        # bodies' explicit refusals and leaving the actual ancestor list unchanged.
+        inherited = parent.methods.values.filter_map do |f|
+          d = @defs_by_func[f]
+          d if d && @def_module.key?(d)
+        end
+        super_call = ->(node) { node.is_a?(Prism::SuperNode) || node.is_a?(Prism::ForwardingSuperNode) || node.compact_child_nodes.any? { super_call.(_1) } }
+        raise "arena inherited mixin super unsupported" if inherited.any? { super_call.(_1) }
+        mixed_in = inherited + mixed_in
+      end
       (mixed_in + stmts.grep(Prism::DefNode) + prepended_defs).each { |d| assigned_ivars(d).each { k.ivar(_1) } } # every field known before any method is lowered
       (k.nullable_ivars ||= []).concat((mixed_in + stmts.grep(Prism::DefNode) + prepended_defs).flat_map { or_written_ivars(_1) }).uniq!
       @visibility = nil
       (mixed_in + stmts + prepended_defs).each do |st|
+        next if @class_effects&.key?(st)
         case st
         when Prism::DefNode
           next if st.receiver.is_a?(Prism::SelfNode) # Owner.m, registered above
@@ -1240,6 +1401,11 @@ module Indus
                 else (st.arguments.arguments).each { |a| nm = a.unescaped.to_sym; (k.methods[nm] || k.readers[nm]) && (st.name == :public ? k.hidden&.delete(nm) : (k.hidden ||= {})[nm] = st.name) } end # private :m
                 next
               end
+              if st.name == :private_class_method && st.receiver.nil? && k.native_origin &&
+                  st.arguments&.arguments&.all? { |name| name.is_a?(Prism::SymbolNode) &&
+                    @native_singleton_visibility[[k.name, name.unescaped.to_sym]] }
+                next # retained by the singleton operation-refusal boundary
+              end
               next if %i[private_constant module_function freeze].include?(st.name) && st.receiver.nil? # visibility is not enforced (every call is resolved at compile time)
               if %i[remove_method undef_method].include?(st.name) && st.receiver.nil? # the method is gone from this class
                 st.arguments.arguments.each { |a| nm = a.unescaped.to_sym; k.methods.delete(nm); k.readers.delete(nm); k.writers.delete(nm); (k.removed ||= {})[nm] = true }
@@ -1266,7 +1432,7 @@ module Indus
           elsif k.readers[old_name] then k.readers[new_name] = k.readers[old_name]
           else raise "alias #{new_name} #{old_name}: no such method in #{k.name}" end
         when Prism::ClassVariableWriteNode, Prism::InstanceVariableWriteNode, Prism::SingletonClassNode, Prism::ClassNode, Prism::ModuleNode then nil # hoisted above
-        else raise "unsupported in class body: #{st.class}"
+        else raise "unsupported in class body #{k.name}: #{st.class} (line #{st.location.start_line})"
         end
       end
     end
@@ -1294,6 +1460,13 @@ module Indus
       (@hash_defaults ||= {})[lname(hash_param)] = :closure_self if hash_param # a Hash.new default block: reads of its hash parameter miss into this very block
       @block_param = (d = @defs_by_func[f]) && d.parameters&.block ? (d.parameters.block.name || :__blk) : (f.name.to_s.end_with?("$blk") ? :__blk : nil)
       @shared = (stmts.is_a?(Array) ? shared_locals(stmts) : []) + shared_in
+      # Prism's method-local table denotes real Ruby slots, initially nil even
+      # when the first assignment is bypassed by an exception or a branch.
+      d&.locals&.each do |name|
+        next if @locals.key?(name) || captured&.include?(name)
+        value = nil_const
+        @locals[name] = @shared.include?(name) ? emit(:cell_new, [value]) : value
+      end
       captured&.each { |nm| @locals[nm] = emit(:fld_get, [@locals[:self], klass.ivar(:"@#{nm}")]) } # a lambda's captures: the value, or the shared cell
       if klass&.closure && klass.outer # a lambda written inside a method: `self` and @ivars are the enclosing object's
         @locals[:self] = emit(:fld_get, [@locals[:self], klass.ivar(:@__self)])
@@ -1312,6 +1485,24 @@ module Indus
       end
       roots = f.name == :main ? (native_registry&.roots || []) : []
       roots.each { |root| emit(:gset, [root.slot, const(0)]) }
+      if f.name == :main
+        (native_registry&.permanent_roots || []).each do |root|
+          emit(:gset, [root.slot, root.type == :float ? emit(:fconst, [0.0]) : nil_const])
+          emit(:gset, [root.active_slot, const(0)])
+        end
+        (native_registry&.deferred_methods || []).each do |method|
+          emit(:gset, [method.slot, const(0)])
+          emit(:gset, [method.active_slot, const(0)])
+        end
+        (native_registry&.singleton_undefs || []).each { emit(:gset, [_1.active_slot, const(0)]) }
+        (native_registry&.unavailable_allocators || []).each do |allocator|
+          emit(:gset, [allocator.slot, const(0)])
+          emit(:gset, [allocator.active_slot, const(0)])
+        end
+        (native_registry&.managed_consts || []).each do |constant|
+          @cur << Inst.new(:gset, [constant.slot, constant.root.type == :float ? emit(:fconst, [0.0]) : nil_const])
+        end
+      end
       last = if roots.empty?
         body.call
       else
@@ -1324,6 +1515,36 @@ module Indus
     def lower_statements(stmts)
       last = nil
       stmts.each do |st|
+        if st.is_a?(Array) && st[0] == :class_effect
+          _, owner, statement = st
+          rewrite = lambda do |node|
+            next node unless node.is_a?(Prism::Node)
+            if node.is_a?(Prism::SelfNode)
+              next Prism::ConstantReadNode.new(node.send(:source), 0, node.location, 0, owner)
+            end
+            changes = {}
+            node.class.instance_method(:initialize).parameters.map(&:last).each do |field|
+              next if %i[source node_id location flags].include?(field) || !node.respond_to?(field)
+              value = node.public_send(field)
+              changes[field] = value.is_a?(Array) ? value.map { rewrite.call(_1) } : rewrite.call(value) if value.is_a?(Array) || value.is_a?(Prism::Node)
+            end
+            node = node.copy(**changes) unless changes.empty?
+            if node.is_a?(Prism::CallNode) && !node.receiver && @funcs[:"#{owner}.#{node.name}"]
+              receiver = Prism::ConstantReadNode.new(node.send(:source), 0, node.location, 0, owner)
+              node.copy(receiver: receiver)
+            else
+              node
+            end
+          end
+          previous_owner = @owner
+          @owner = owner
+          begin
+            last = expr(rewrite.call(statement))
+          ensure
+            @owner = previous_owner
+          end
+          next
+        end
         if st.is_a?(Array) && st[0] == :method_added # A.method_added(:m) for each def, if the class (or an ancestor) defines the hook
           anc = @classes[st[1]]
           anc = anc.superclass while anc && !@funcs[:"#{anc.name}.method_added"]
@@ -1439,15 +1660,52 @@ module Indus
     # runs; one Regexp object per literal, built when first evaluated and kept in a global
     def regexp_groups(n) = Regex.compile(n.unescaped, n.ignore_case? ? "i" : "")[1]
 
-    def regexp_value(n)
-      raise "regexp with interpolation: not supported (the pattern must be known at compile time)" unless n.is_a?(Prism::RegularExpressionNode)
-      fl = +""
-      fl << "i" if n.ignore_case?
-      raise "regexp /x flag: not supported" if n.extended?
+    def pure_regex_initializer?(node)
+      return true if node.is_a?(Prism::StringNode) || node.is_a?(Prism::RegularExpressionNode)
+      node.is_a?(Prism::InterpolatedRegularExpressionNode) && node.parts.all? do |part|
+        part.is_a?(Prism::StringNode) || part.is_a?(Prism::EmbeddedStatementsNode) && part.statements&.body&.size == 1 && part.statements.body.first.is_a?(Prism::ConstantReadNode)
+      end
+    end
+
+    def regexp_literal(n, seen = [])
       raise "regexp /m flag: not supported" if n.multi_line?
-      prog, ngroups, names = Regex.compile(n.unescaped, fl)
+      flags = (n.ignore_case? ? "i" : "") + (n.extended? ? "x" : "")
+      return [n.unescaped, flags] if n.is_a?(Prism::RegularExpressionNode)
+      raise "regexp interpolation needs a main-frame constant initializer" unless @f.name == :main
+      source = n.parts.map do |part|
+        next part.unescaped if part.is_a?(Prism::StringNode)
+        expression = part.statements.body.first if part.is_a?(Prism::EmbeddedStatementsNode) && part.statements&.body&.size == 1
+        declaration = @literal_regex_constants[expression.name] if expression.is_a?(Prism::ConstantReadNode)
+        unless declaration && declaration.location.start_offset < expression.location.start_offset && !seen.include?(expression.name)
+          raise "regexp interpolation needs an earlier unique literal constant"
+        end
+        start = declaration.location.start_offset
+        finish = expression.location.start_offset
+        @literal_regex_actions.each do |position, action|
+          next unless position > start && position < finish
+          unless action.is_a?(Prism::ConstantWriteNode) && pure_regex_initializer?(action.value)
+            raise "regexp interpolation crosses a potentially mutating initializer"
+          end
+        end
+        value = declaration.value
+        if value.is_a?(Prism::StringNode)
+          value.unescaped
+        elsif value.is_a?(Prism::RegularExpressionNode) || value.is_a?(Prism::InterpolatedRegularExpressionNode)
+          pattern, options = regexp_literal(value, [*seen, expression.name])
+          bits = (options.include?("i") ? Regexp::IGNORECASE : 0) | (options.include?("x") ? Regexp::EXTENDED : 0)
+          Regexp.new(pattern, bits).to_s
+        else
+          raise "regexp interpolation supports literal String and Regexp constants only"
+        end
+      end.join
+      [source, flags]
+    end
+
+    def regexp_value(n)
+      source, fl = regexp_literal(n)
+      prog, ngroups, names = Regex.compile(source, fl)
       @regexps ||= {}
-      key = [n.unescaped, fl]
+      key = [source, fl]
       gname = (@regexps[key] ||= :"__RE#{@regexps.size}")
       # the object: lazily built at the use site when the global is still nil (a cheap check)
       cur = emit(:gget, [gname])
@@ -1462,7 +1720,7 @@ module Indus
       o = emit(:onew, [k])
       names_v = emit(:anew, [const(ngroups + 1), emit(:sconst, [""])])
       names.each_with_index { |nm, ix| names_v = emit(:aset, [names_v, const(ix), emit(:sconst, [nm])]) if nm }
-      emit(:call, [k.methods.fetch(:initialize), o, arr, const((ngroups + 1) * 2), emit(:sconst, [n.unescaped]), names_v])
+      emit(:call, [k.methods.fetch(:initialize), o, arr, const((ngroups + 1) * 2), emit(:sconst, [source]), names_v])
       emit(:gset, [gname, o])
       tend = @cur; emit(:br, [mb])
       @cur = eb; emit(:br, [mb])
@@ -1508,12 +1766,130 @@ module Indus
       emit(:mcall, [writer, rv, v])
       v
     end
-    def me_val = @name_pfx ? @locals.fetch(:"#{@name_pfx}self") : @locals.fetch(:self)
+    def me_val
+      if @owner && !@klass && !@locals.key?(:self)
+        node = Prism.parse("Placeholder").value.statements.body.first.copy(name: @owner)
+        value = emit(:sconst, [@owner.to_s])
+        value.class_origin = node
+        value
+      else
+        @name_pfx ? @locals.fetch(:"#{@name_pfx}self") : @locals.fetch(:self)
+      end
+    end
     # @x outside any class (main, top-level defs): the toplevel object's ivars, as globals
     def ivar_owner = @owner || (@klass.nil? && !@locals.key?(:self) && !(@name_pfx && @locals.key?(:"#{@name_pfx}self")) ? :main : nil) || (@klass&.closure && @klass.outer.nil? && !@klass.ie_self && !@in_block_of_object ? :main : nil) # a closure made at the top level: its ivars are main's
     # append to the *current* block after the arguments have been evaluated
     # (lowering an argument may move @cur: loops, inlining)
-    def emit(op, args = [], cond = nil) = (@cur << Inst.new(op, args, cond))
+    def emit(op, args = [], cond = nil)
+      if op == :gset && native_registry&.managed_const_at(args.first) && !@managed_constant_store
+        raise "managed source constant reassignment unsupported"
+      end
+      if %i[gget gset].include?(op) && args.first.to_s.start_with?("$__indus_source_")
+        definition = @defs_by_func[@f]
+        unless definition && definition.send(:source).equal?(@ast.send(:source)) && definition.location.end_line <= (Lower.prelude_lines || 0)
+          raise "source value metadata is private"
+        end
+      end
+      demand(args.first.name) if op == :call && args.first.is_a?(Func) && @lazy_owners&.key?(args.first.name)
+      if native_registry&.source_values? && !@f.name.to_s.start_with?("__source_")
+        receiver = if op == :mcall && MUTATORS.include?(args[0]) then args[1]
+                   elsif %i[idx_set aset apop lshift_or_append sappend bufappend].include?(op) then args[0]
+                   end
+        @cur << Inst.new(:source_guard, [receiver]) if receiver
+      end
+      @cur << Inst.new(op, args, cond)
+    end
+    def managed_constant_check(constant, message, already_registered)
+      registry_slot_check(constant.root.active_slot, message, already_registered)
+    end
+
+    def singleton_tombstone_for_call(owner, name)
+      klass = @classes[owner]
+      while klass
+        function = @funcs[:"#{klass.name}.#{name}"]
+        return nil if function && !@inherited_cm&.[]([klass.name, name])
+        if (tombstone = native_registry&.singleton_undef_for(klass.name, name))
+          return [klass, tombstone]
+        end
+        klass = klass.superclass
+      end
+      nil
+    end
+
+    def lower_singleton_tombstone_call(n, args, klass, tombstone)
+      raise "singleton tombstone call blocks/keywords/splats unsupported" if n.block || args.any? { _1.is_a?(Prism::SplatNode) || _1.is_a?(Prism::KeywordHashNode) }
+      bindings = args.each_with_index.map do |argument, index|
+        name = :"__tombstone_arg_#{index}"
+        [name, @locals[name], expr(argument)]
+      end
+      bindings.each { |name, _, value| @locals[name] = value }
+      parent = klass.superclass
+      parent = parent.superclass while parent && !@funcs[:"#{parent.name}.#{n.name}"]
+      function = parent && @funcs[:"#{parent.name}.#{n.name}"]
+      deferred = function && @native_deferred_defs[@defs_by_func[function]]
+      call = if deferred
+        "__native_tombstone_fatal(#{tombstone.key.inspect})"
+      elsif parent
+        "#{parent.name}.#{n.name}(#{bindings.map(&:first).join(', ')})"
+      else
+        "raise NoMethodError, #{("undefined method '#{n.name}' for class #{n.receiver.name}").inspect}"
+      end
+      code = "if __native_singleton_removed(#{tombstone.key.inspect}); raise NoMethodError, #{("undefined method '#{n.name}' for class #{n.receiver.name}").inspect}; else; #{call}; end"
+      expr(Prism.parse(code).value.statements.body.first)
+    ensure
+      (bindings || []).each { |name, previous, _| previous ? @locals[name] = previous : @locals.delete(name) }
+    end
+
+    def inject_deferred_method_metadata(ast)
+      pending = (native_registry&.deferred_methods || []).group_by(&:owner)
+      rewrite = lambda do |node|
+        return node.map { rewrite.call(_1) } if node.is_a?(Array)
+        return node unless node.is_a?(Prism::Node)
+        if (node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)) && (entries = pending.delete(node.constant_path.name))
+          additions = entries.flat_map do |entry|
+            params = entry.arity < 0 ? "*args" : (0...entry.arity).map { "a#{_1}" }.join(", ")
+            signature = entry.kind == :singleton ? "self.#{entry.name}" : entry.name.to_s
+            parsed = Prism.parse("def #{signature}(#{params}); __native_method_unavailable(#{entry.key.inspect}); end")
+            definition = parsed.value.statements.body.first
+            unless parsed.errors.empty? && definition.is_a?(Prism::DefNode) && definition.name == entry.name
+              raise "invalid deferred Ruby method name"
+            end
+            @native_deferred_defs[definition] = entry
+            visibility = entry.kind == :singleton ? "private_class_method" : "private"
+            entries = [definition]
+            entries << Prism.parse("#{visibility} #{entry.name.inspect}").value.statements.body.first if entry.visibility == :private
+            entries
+          end
+          body = node.body ? node.body.copy(body: additions + node.body.body) : ast.statements.copy(body: additions)
+          node = node.copy(body: body)
+        end
+        changes = {}
+        node.class.instance_method(:initialize).parameters.map(&:last).each do |field|
+          next if %i[source node_id location flags].include?(field) || !node.respond_to?(field)
+          value = node.public_send(field)
+          mapped = rewrite.call(value)
+          changes[field] = mapped unless mapped.equal?(value) || mapped == value
+        end
+        changes.empty? ? node : node.copy(**changes)
+      end
+      result = rewrite.call(ast)
+      raise "deferred method owner must be a declared namespace: #{pending.keys.join(', ')}" unless pending.empty?
+      result
+    end
+
+    def registry_slot_check(slot, message, already_registered)
+      active = emit(:gget, [slot])
+      previous = @locals[:__managed_constant_active]
+      @locals[:__managed_constant_active] = active
+      operator = already_registered ? "!=" : "=="
+      condition = Prism.parse("__managed_constant_active = 0; __managed_constant_active #{operator} 0").value.statements.body.last
+      error_class = already_registered ? "RuntimeError" : "NameError"
+      guard = Prism.parse("raise #{error_class}, #{message.inspect} if true").value.statements.body.first
+      expr(guard.copy(predicate: condition))
+    ensure
+      previous ? @locals[:__managed_constant_active] = previous : @locals.delete(:__managed_constant_active)
+    end
+
     def const(v) = emit(:const, [v])
     def yields?(d) = d.body && d.body.body.any? { |st| contains_yield?(st) }
     def contains_yield?(node)
@@ -1526,6 +1902,7 @@ module Indus
     def fconst(v) = (emit(:fconst, [v]))
 
     def expr(n)
+      return @source_receiver_cache[n] if @source_receiver_cache&.key?(n)
       case n
       when Prism::IntegerNode
         if n.value >= -(1 << 63) && (n.value < (1 << 63) || n.value < (1 << 64) && n.location.start_line <= (Lower.prelude_lines || 0)) then const(n.value) # (an unsigned 64-bit pattern such as 0x8000000000000000 stays a word in the prelude: its float tables)
@@ -1549,7 +1926,18 @@ module Indus
       when Prism::BeginNode then begin_expr(n)
       when Prism::RescueModifierNode then rescue_modifier(n) # expr rescue fallback
       when Prism::SuperNode, Prism::ForwardingSuperNode # super(args) / super: the superclass's version of this method
-        raise "super outside a method" unless @klass && @f.cls
+        unless @klass && @f.cls
+          message = "singleton or top-level super unsupported: #{@f.name}"
+          refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+          refusal.load_refusal = message
+          return refusal
+        end
+        if n.block
+          message = "super with block unsupported: #{@f.name}"
+          refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+          refusal.load_refusal = message
+          return refusal
+        end
         mname = @f.name.to_s.split("#").last.delete("'").sub(/@v\d+\z/, "").to_sym
         sup = @f.shadowed || @klass.superclass&.find_method(mname)
         if sup.nil? # Object's own: method_missing raises NoMethodError, respond_to? is false (no method above answered)
@@ -1565,13 +1953,75 @@ module Indus
           when :initialize then return nil_const # Object#initialize takes nothing and does nothing
           when :to_s, :inspect then return emit(:sconst, ["#<#{@klass.name}>"])
           when :freeze, :dup, :clone, :itself then return me_val # no frozen bit; the object itself
-          when :== then return emit(:cmp, [me_val, expr(n.arguments.arguments[0])], :eq) # Object#==: identity
+          when :==
+            other = if n.is_a?(Prism::SuperNode)
+              arguments = n.arguments&.arguments || []
+              unless arguments.size == 1 && !arguments.first.is_a?(Prism::SplatNode) && !arguments.first.is_a?(Prism::KeywordHashNode)
+                message = "unproved super == arguments: #{@f.name}"
+                refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+                refusal.load_refusal = message
+                return refusal
+              end
+              expr(arguments.first)
+            else
+              definition = @defs_by_func[@f]
+              parameters = definition&.parameters
+              names = definition ? def_param_names(definition) : []
+              unless names.size == 1 && !(parameters && (parameters.rest || parameters.keyword_rest || parameters.keywords.any? || parameters.posts.any? || parameters.block))
+                message = "unproved forwarding super == parameters: #{@f.name}"
+                refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+                refusal.load_refusal = message
+                return refusal
+              end
+              shared?(names.first) ? emit(:cell_get, [@locals.fetch(lname(names.first))]) : @locals.fetch(lname(names.first))
+            end
+            return emit(:cmp, [me_val, other], :eq).tap { _1.identity_cmp = true } # Object#==: identity
           when :hash then return emit(:handle, [me_val])
           end
-          raise "super: no #{mname} above #{@klass.name}"
+          # Ruby permits the definition even when its super target is missing
+          # from our proved method inventory. Refuse only a reached body; never
+          # invent Numeric#coerce's result or infer that native metadata is absent.
+          message = "unproved super binding: no #{mname} above #{@klass.name}"
+          refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+          refusal.load_refusal = message
+          return refusal
         end
-        args = n.is_a?(Prism::SuperNode) ? (n.arguments&.arguments || []) : @f.params[1..].map { nil }
-        vals = n.is_a?(Prism::SuperNode) ? method_args(sup, args) : @f.params[1..]
+        if n.is_a?(Prism::SuperNode)
+          args = n.arguments&.arguments || []
+          if args.any? { _1.is_a?(Prism::SplatNode) || _1.is_a?(Prism::KeywordHashNode) }
+            message = "super with splat or keyword arguments unsupported: #{@f.name}"
+            refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+            refusal.load_refusal = message
+            return refusal
+          end
+          vals = method_args(sup, args)
+        else
+          definition = @defs_by_func[@f]
+          parameters = definition&.parameters
+          sup_parameters = @defs_by_func[sup]&.parameters
+          same_shape = parameters && sup_parameters &&
+            parameters.requireds.size == sup_parameters.requireds.size &&
+            parameters.optionals.size == sup_parameters.optionals.size &&
+            !!parameters.rest == !!sup_parameters.rest &&
+            parameters.posts.size == sup_parameters.posts.size &&
+            parameters.keywords.map(&:name) == sup_parameters.keywords.map(&:name) &&
+            !!parameters.keyword_rest == !!sup_parameters.keyword_rest &&
+            !parameters.block && !sup_parameters.block
+          if parameters && (parameters.rest || parameters.keyword_rest || parameters.keywords.any? || parameters.posts.any? || parameters.block) && !same_shape
+            message = "forwarding super with rest/keyword/post/block parameters unsupported: #{@f.name}"
+            refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+            refusal.load_refusal = message
+            return refusal
+          end
+          names = definition ? def_param_names(definition) : []
+          unless names.size == sup.params.size - 1
+            message = "forwarding super arity mismatch: #{@f.name} (#{names.size} for #{sup.params.size - 1})"
+            refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+            refusal.load_refusal = message
+            return refusal
+          end
+          vals = names.map { |name| shared?(name) ? emit(:cell_get, [@locals.fetch(lname(name))]) : @locals.fetch(lname(name)) }
+        end
         emit(:call, [sup, me_val, *vals])
       when Prism::LambdaNode then lambda_value(n)
       when Prism::ConstantPathNode then expr_const_path(n)
@@ -1667,13 +2117,25 @@ module Indus
         ((@ivar_kinds ||= {})[[@klass&.name, n.name]] ||= kind_of(n.value)) if @klass
         emit(:fld_set, [me_val, @klass.ivar(n.name), v]); v
       when Prism::ConstantReadNode
+        if (constant = native_registry&.managed_const_at(n.name))
+          managed_constant_check(constant, "uninitialized managed constant", false)
+          return emit(:gget, [constant.slot])
+        end
         if n.name == :ARGV then emit(:anew, [const(0), emit(:sconst, [""])]) # no arguments: an empty array of strings (ARGV[k] is nil, ARGV.size 0)
         elsif @classes[n.name] || @modules.include?(n.name) then emit(:sconst, [n.name.to_s]).tap { _1.class_origin = n }
-        elsif (o = const_owner(n.name)) then emit(:gget, [:"#{o}::#{n.name}"])
+        elsif (o = const_owner(n.name))
+          slot = :"#{o}::#{n.name}"
+          if (constant = native_registry&.managed_const_at(slot))
+            managed_constant_check(constant, "uninitialized managed constant", false)
+          end
+          emit(:gget, [slot])
         else emit(:gget, [n.name]) end
       when Prism::ConstantWriteNode
         v = expr(n.value); emit(:gset, [n.name, v]); v
       when Prism::GlobalVariableReadNode
+        if n.name.to_s.start_with?("$__indus_source_") && (!n.send(:source).equal?(@ast.send(:source)) || n.location.end_line > (Lower.prelude_lines || 0))
+          raise "source value metadata is private"
+        end
         case n.name
         when :$~ then emit(:call, [demand(:__re_groups_array)])
         when :$! then emit(:gget, [:__current_exception])
@@ -1685,6 +2147,9 @@ module Indus
       when Prism::RegularExpressionNode, Prism::InterpolatedRegularExpressionNode then regexp_value(n)
       when Prism::MatchWriteNode then expr(n.call) # /(?<x>..)/ =~ s with named captures: the match itself (names unsupported, parser refuses)
       when Prism::GlobalVariableWriteNode, Prism::ClassVariableWriteNode # @@x: one global per name (a hierarchy shares it in Ruby too)
+        if n.name.to_s.start_with?("$__indus_source_") && (!n.send(:source).equal?(@ast.send(:source)) || n.location.end_line > (Lower.prelude_lines || 0))
+          raise "source value metadata is private"
+        end
         v = expr(n.value); emit(:gset, [n.name, v]); v
       when Prism::ClassVariableReadNode then emit(:gget, [n.name])
       when Prism::ClassVariableOperatorWriteNode # @@count += 1
@@ -1702,7 +2167,10 @@ module Indus
           return (@locals[lname(n.name)] = lambda_value(n.value))
         end
         v = expr(n.value) # value first: loops replace @locals
-        (@kinds ||= {})[lname(n.name)] = kind_of(n.value)
+        # An actual allocation is stronger than a syntactic guess (notably
+        # implicit self.new inside a class method). Custom constructors remain
+        # calls, and must not be assigned the nominal class as their result.
+        (@kinds ||= {})[lname(n.name)] = v.op == :onew ? v.args[0].name : kind_of(n.value)
         (@hash_defaults ||= {})[lname(n.name)] = hash_default_node(n.value) if hash_new_with_default?(n.value)
         return write_shared(n.name, v) if shared?(n.name)
         @locals[lname(n.name)] = v
@@ -1729,7 +2197,7 @@ module Indus
                  else lefts end
                end
         targets.zip(vals).each do |t, v|
-          next if t.is_a?(Prism::SplatNode) && t.expression.nil? # a, * = arr
+          next if t.is_a?(Prism::ImplicitRestNode) || t.is_a?(Prism::SplatNode) && t.expression.nil? # a, = arr / a, * = arr
           t = t.expression if t.is_a?(Prism::SplatNode)
           case t
           when Prism::LocalVariableTargetNode, Prism::RequiredParameterNode then shared?(t.name) ? write_shared(t.name, v) : @locals[lname(t.name)] = v # a captured local: through its cell (a RequiredParameterNode: a destructured block parameter)
@@ -2029,7 +2497,10 @@ module Indus
     end
 
     def narrow(facts)
-      facts.each { |nm, cname| @locals[nm] = emit(:unbox, [@locals.fetch(nm), kind_for(cname)]) if @locals[nm] }
+      facts.each do |nm, cname|
+        next if (@modules || []).include?(cname) || %i[Comparable Numeric].include?(cname) # membership in an abstract numeric/module family is not a concrete storage representation
+        @locals[nm] = emit(:unbox, [@locals.fetch(nm), kind_for(cname)]) if @locals[nm]
+      end
     end
 
     # a narrowed name was only a view: unless the region assigned it, the original flows on
@@ -2080,6 +2551,55 @@ module Indus
     end
 
     def call(n)
+      if native_registry&.source_values? && n.receiver && MUTATORS.include?(n.name) && !@f.name.to_s.start_with?("__source_")
+        receiver = expr(n.receiver) # exactly once, before arguments, even for direct helper lowering
+        @source_receiver_cache ||= {}.compare_by_identity
+        previous_receiver = @source_receiver_cache[n.receiver]
+        @source_receiver_cache[n.receiver] = receiver
+        cached_receiver = n.receiver
+        cached_arguments = []
+        (n.arguments&.arguments || []).each do |argument|
+          if argument.is_a?(Prism::SplatNode) || argument.is_a?(Prism::KeywordHashNode)
+            raise "source-value mutation with splat/keyword arguments unsupported"
+          end
+          argument_value = expr(argument) # Ruby evaluates every argument BEFORE the frozen check
+          cached_arguments << [argument, @source_receiver_cache[argument], @source_receiver_cache.key?(argument)]
+          @source_receiver_cache[argument] = argument_value
+        end
+        @cur << Inst.new(:source_guard, [receiver])
+      end
+      value = lower_call(n)
+      if n.name == :freeze && @family_freeze_sites.include?(n.location.start_offset)
+        guard = emit(:call, [demand(:__bootstrap_freeze_value), value])
+        guard.load_refusal = :class_family_freeze
+        guard
+      else
+        value
+      end
+    rescue UnprovedCallShape => error
+      # No argument ABI can be selected for this unresolved receiver. Retain a
+      # bottom marker so an unused body need not block library initialization.
+      refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [error.message])])
+      refusal.load_refusal = error.message
+      refusal
+    ensure
+      if cached_receiver
+        (cached_arguments || []).reverse_each do |argument, previous, existed|
+          existed ? @source_receiver_cache[argument] = previous : @source_receiver_cache.delete(argument)
+        end
+        previous_receiver ? @source_receiver_cache[cached_receiver] = previous_receiver : @source_receiver_cache.delete(cached_receiver)
+      end
+    end
+
+    def lower_call(n)
+      # Intrinsic dispatch follows ordinary prelude definitions. Reject this
+      # private helper before that dispatch; compiler-generated IR calls demand
+      # it directly and never pass through this user-call path.
+      raise "native fatal refusal helper is private" if n.name == :__native_fatal_unavailable
+      if n.receiver.is_a?(Prism::SelfNode) && @owner && !@klass && !@locals.key?(:self)
+        receiver = Prism::ConstantReadNode.new(n.send(:source), 0, n.receiver.location, 0, @owner)
+        return call(n.copy(receiver: receiver))
+      end
       if %i[__native_word_get __native_word_set].include?(n.name) && n.receiver
         raise "native words require the current instance" unless n.receiver.is_a?(Prism::SelfNode)
         n = n.copy(receiver: nil)
@@ -2104,6 +2624,101 @@ module Indus
         return call(n.copy(receiver: value.class_origin))
       end
       args = n.arguments&.arguments || []
+      definition = @defs_by_func[@f]
+      trusted_core = definition && definition.send(:source).equal?(@ast.send(:source)) && definition.location.end_line <= (Lower.prelude_lines || 0)
+      if !n.receiver && n.name.to_s.start_with?("__source_") && !trusted_core
+        raise "source value helper requires trusted core factory"
+      end
+      source_metadata_constructor = n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :IndusSourceValue &&
+        definition && definition.send(:source).equal?(@ast.send(:source)) && definition.location.end_line <= (Lower.prelude_lines || 0)
+      if n.receiver.is_a?(Prism::ConstantReadNode) && (klass = @classes[n.receiver.name])&.allocation_refusal && %i[new allocate].include?(n.name) && !@funcs[:"#{klass.name}.#{n.name}"]
+        args.each { expr(_1) }
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [klass.allocation_refusal])])
+        refusal.load_refusal = klass.allocation_refusal
+        return refusal
+      end
+      if n.receiver.is_a?(Prism::ConstantReadNode) && (klass = @classes[n.receiver.name])&.internal_allocation && %i[new allocate].include?(n.name) && !source_metadata_constructor
+        args.each { expr(_1) }
+        return emit(:call, [demand(:__raise_no_method), emit(:sconst, ["undefined method '#{n.name}' for class #{klass.name}"])])
+      end
+      if n.receiver.is_a?(Prism::ConstantReadNode) && (found = singleton_tombstone_for_call(n.receiver.name, n.name))
+        return lower_singleton_tombstone_call(n, args, *found)
+      end
+      if n.receiver.is_a?(Prism::ConstantReadNode) && (owner = @classes[n.receiver.name]) &&
+          %i[respond_to? method_defined? public_method_defined? private_method_defined?].include?(n.name) &&
+          args.size.between?(1, 2) && (args[0].is_a?(Prism::SymbolNode) || args[0].is_a?(Prism::StringNode))
+        method_name = args[0].unescaped.to_sym
+        kind = n.name == :respond_to? ? :singleton : :instance
+        ancestor = owner
+        spec = nil
+        while ancestor && !spec
+          spec = native_registry&.deferred_method_for(ancestor.name, kind, method_name)
+          ancestor = ancestor.superclass
+        end
+        if spec
+          function = kind == :singleton ? @funcs[:"#{owner.name}.#{method_name}"] : owner.find_method(method_name)
+          if function && !@native_deferred_defs[@defs_by_func[function]].equal?(spec)
+            raise "deferred method reflection after Ruby override unsupported"
+          end
+          include_private = args[1].is_a?(Prism::TrueNode) if args.size == 2
+          if args.size == 2 && !args[1].is_a?(Prism::TrueNode) && !args[1].is_a?(Prism::FalseNode)
+            raise "deferred method visibility query requires literal flag"
+          end
+          visible = n.name == :private_method_defined? ? spec.visibility == :private : spec.visibility == :public || include_private
+          return (value = const(0); value.ty = :bool; value) unless visible
+          value = emit(:cmp, [emit(:gget, [spec.active_slot]), const(0)], :ne)
+          if kind == :singleton && (tombstone = native_registry&.singleton_undef_for(owner.name, method_name))
+            value = emit(:and, [value, emit(:cmp, [emit(:gget, [tombstone.active_slot]), const(0)], :eq)])
+          end
+          return value
+        end
+      end
+      if %i[const_get const_defined?].include?(n.name) && n.receiver.is_a?(Prism::ConstantReadNode) && args.size == 1 && (args[0].is_a?(Prism::SymbolNode) || args[0].is_a?(Prism::StringNode))
+        constant = native_registry&.managed_const_at(:"#{n.receiver.name}::#{args[0].unescaped}")
+        if constant
+          return emit(:cmp, [emit(:gget, [constant.root.active_slot]), const(0)], :ne) if n.name == :const_defined?
+          managed_constant_check(constant, "uninitialized managed constant", false)
+          return emit(:gget, [constant.slot])
+        end
+      end
+      if !n.receiver && %i[caller caller_locations].include?(n.name) && !@funcs[n.name] && !@klass&.find_method(n.name)
+        message = "Ruby frame inspection unsupported: #{n.name}"
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+        refusal.load_refusal = message
+        return refusal
+      end
+      if %i[const_get const_defined?].include?(n.name) && (n.receiver.is_a?(Prism::ConstantReadNode) && (@classes[n.receiver.name] || @modules.include?(n.receiver.name)) || !n.receiver && @owner && !@klass) && !(args.size == 1 && !n.block && (args.first.is_a?(Prism::StringNode) || args.first.is_a?(Prism::SymbolNode)))
+        message = "dynamic constant lookup unsupported: #{n.name} in #{@f.name}"
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+        refusal.load_refusal = message
+        return refusal
+      end
+      static_owner = n.receiver.name if n.receiver.is_a?(Prism::ConstantReadNode)
+      static_owner = @owner if n.receiver.nil? || n.receiver.is_a?(Prism::SelfNode)
+      target = @funcs[:"#{static_owner}.#{n.name}"] if static_owner
+      visibility_owner = @classes[static_owner] if static_owner
+      while visibility_owner
+        if @native_singleton_visibility&.[]([visibility_owner.name, n.name])
+          message = "native singleton visibility call unsupported: #{static_owner}.#{n.name}"
+          args.each { expr(_1) }
+          refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+          refusal.load_refusal = message
+          return refusal
+        end
+        visibility_owner = visibility_owner.superclass
+      end
+      definition = @defs_by_func[target] if target
+      entries = definition&.body&.body || []
+      if entries.size == 1 && (entry = entries.first).is_a?(Prism::CallNode) && entry.receiver.nil? && %i[__native_unavailable __compiler_unavailable].include?(entry.name)
+        return intrinsic(entry.name, entry.arguments&.arguments || [])
+      end
+      if n.receiver.is_a?(Prism::ConstantReadNode) && (native_class = @classes[n.receiver.name]) && native_class.native_origin &&
+          %i[instance_method method public_method singleton_method method_defined? public_method_defined? private_method_defined? instance_methods public_instance_methods private_instance_methods protected_instance_methods singleton_methods methods public_methods private_methods protected_methods respond_to?].include?(n.name)
+        message = "native method reflection unsupported: #{native_class.name}.#{n.name}"
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+        refusal.load_refusal = message
+        return refusal
+      end
       # a[(1..)] / s[(..2)]: the parentheses around a range argument mean nothing
       if %i[[] slice []= byteslice values_at].include?(n.name) && args.any? { |a| a.is_a?(Prism::ParenthesesNode) && a.body.is_a?(Prism::StatementsNode) && a.body.body.size == 1 && a.body.body[0].is_a?(Prism::RangeNode) }
         args = args.map { |a| a.is_a?(Prism::ParenthesesNode) && a.body.is_a?(Prism::StatementsNode) && a.body.body.size == 1 && a.body.body[0].is_a?(Prism::RangeNode) ? a.body.body[0] : a }
@@ -2360,7 +2975,7 @@ module Indus
       if n.receiver.nil? && n.name.to_s.start_with?("__") && !@funcs[n.name] && !(@klass && @klass.find_method(n.name))
         return (r = emit(:shl, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shl_raw
         return (r = emit(:shr, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shr_raw
-        raise "native calls reject blocks" if %i[__native_call __native_root_allocate __native_word_get __native_word_set __native_callback].include?(n.name) && n.block
+        raise "native calls reject blocks" if %i[__native_call __native_root_allocate __native_root_address __native_word_get __native_word_set __native_callback].include?(n.name) && n.block
         return intrinsic(n.name, args) # the GC prelude's raw memory access
       end
       if n.name == :-@ && args.empty? # unary minus: 0 - x
@@ -2556,6 +3171,7 @@ module Indus
                 end
         pack_values(names.map { |nm| c = const(sym_id(nm.to_s)); c.ty = :sym; c })
       elsif %i[owner name arity].include?(n.name) && args.empty? && n.receiver.is_a?(Prism::CallNode) && n.receiver.name == :instance_method && n.receiver.receiver.is_a?(Prism::ConstantReadNode) && (uk = @classes[n.receiver.receiver.name]) && n.receiver.arguments&.arguments&.first.is_a?(Prism::SymbolNode)
+        raise Native::Error, "native unbound methods are unsupported: #{uk.name}" if uk.native_origin
         um = n.receiver.arguments.arguments.first.unescaped.to_sym
         case n.name
         when :owner then (c = uk; c = c.superclass while c && !c.methods.key?(um) && !c.readers.key?(um) && !c.writers.key?(um); emit(:sconst, [(c || uk).name.to_s]))
@@ -2566,6 +3182,7 @@ module Indus
         rest = n.name == :bind_call ? args[1..] : args
         expr(Prism::CallNode.new(n.send(:source), 0, n.location, 0, obj, nil, mname, nil, nil, rest.empty? ? nil : Prism::ArgumentsNode.new(n.send(:source), 0, n.location, 0, rest), nil, nil, nil))
       elsif %i[method_defined? instance_method public_method_defined? private_method_defined?].include?(n.name) && n.receiver.is_a?(Prism::ConstantReadNode) && (kk = @classes[n.receiver.name]) && args[0].is_a?(Prism::SymbolNode)
+        raise Native::Error, "native unbound methods are unsupported: #{kk.name}" if n.name == :instance_method && kk.native_origin
         nm = args[0].unescaped.to_sym; has = kk.find_method(nm) || kk.find_reader(nm) || kk.find_writer(nm)
         raise "#{n.receiver.name}.instance_method(:#{nm}): no such method" if n.name == :instance_method && !has
         return emit(:sconst, ["#<UnboundMethod: #{n.receiver.name}##{nm}>"]) if n.name == :instance_method # a method object: bind(obj).call is the call (below)
@@ -2590,9 +3207,8 @@ module Indus
         pack_values(@struct_fields[n.receiver.name].map { |fl| c = const(sym_id(fl.to_s)); c.ty = :sym; c })
       elsif n.name == :superclass && args.empty? && n.receiver.is_a?(Prism::ConstantReadNode) && @classes[n.receiver.name]
         emit(:sconst, [(@classes[n.receiver.name].superclass&.name || :Object).to_s])
-      elsif n.name == :frozen? && args.empty? && n.receiver # no frozen bit: literals and objects report false, symbols/numbers/nil true
-        k = n.receiver
-        emit(:const, [k.is_a?(Prism::SymbolNode) || k.is_a?(Prism::IntegerNode) || k.is_a?(Prism::FloatNode) || k.is_a?(Prism::NilNode) || k.is_a?(Prism::TrueNode) || k.is_a?(Prism::FalseNode) ? 1 : 0]).tap { _1.ty = :bool }
+      elsif n.name == :frozen? && args.empty? && n.receiver
+        emit(:mcall, [:frozen?, expr(n.receiver)]) # actual receiver/class method before settled builtin answer
       elsif n.name == :name && args.empty? && n.receiver.is_a?(Prism::CallNode) && n.receiver.name == :class && n.receiver.arguments.nil? && n.receiver.receiver
         expr(n.receiver) # obj.class.name: the class is already its name (no class objects)
       elsif n.name == :ancestors && args.empty? && n.receiver.is_a?(Prism::ConstantReadNode) && (ak = @classes[n.receiver.name]) # Klass.ancestors: names, known here
@@ -2715,9 +3331,12 @@ module Indus
         len = args[0] ? expr(args[0]) : const(0); fill = args[1] ? expr(args[1]) : (c = const(0); c.ty = :nil; c)
         fill = emit(:box, [fill]) unless args[1] # real nil-filled storage, not an untyped empty-array seed
         emit(:anew, [len, fill])
+      elsif n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && (constructor = @funcs[:"#{n.receiver.name}.new"])
+        constructor = demand(constructor.name)
+        emit(:call, [constructor, *call_args_raw(constructor, args, 0)])
       elsif n.name == :new && (n.receiver.is_a?(Prism::ConstantReadNode) || n.receiver.is_a?(Prism::ConstantPathNode)) && @classes[n.receiver.name]
         k = @classes[n.receiver.name]
-        obj = emit(:onew, [k])
+        obj = allocate_instance(k)
         if (init = k.find_method(:initialize))
           if (fields = @struct_fields&.[](k.name)) && (@struct_kw&.[](k.name) || args.size < fields.size || args.last.is_a?(Prism::KeywordHashNode) && @struct_kw_ok&.[](k.name)) # Struct: keyword_init, or fewer values than members (the rest nil); Data: either
             given = {}
@@ -2737,6 +3356,11 @@ module Indus
         nil_const
       elsif %i[instance_variable_get instance_variable_set instance_variable_defined? instance_variables].include?(n.name) && (n.receiver ? (kd = kind_of(n.receiver)).is_a?(Symbol) && @classes[kd] : @klass && !@klass.closure)
         k = n.receiver ? @classes[kd] : @klass; rv = n.receiver ? expr(n.receiver) : me_val
+        if k.immutable
+          refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, ["canonical value ivar reflection/mutation unsupported"])])
+          refusal.load_refusal = "canonical value ivar reflection/mutation unsupported"
+          return refusal
+        end
         if n.name == :instance_variables && k.reflective # the table's names whose field holds something (nil = unset), claimed spares included
           k.ivars.each { sym_id(_1.to_s) }
           @reflective_tabs = (@reflective_tabs || {}).merge(k.name => true)
@@ -3046,12 +3670,21 @@ module Indus
         thread_class = @classes[:Thread] if @classes[:IndusThreadRuntime] && rv.op == :call && rv.args[0].name == :"Thread.current"
         emit(:mcall, [n.name, rv, *object_args(n, args, thread_class, rv)])
       elsif n.name == :new && n.receiver.nil? && @owner && (ok = @classes[@owner]) # `new` inside def self.x: this class
-        obj = emit(:onew, [ok])
+        obj = allocate_instance(ok)
         (init = ok.find_method(:initialize)) && emit(:call, [init, obj, *method_args(init, args)])
         obj
-      elsif @klass && n.receiver.nil? && @klass.find_method(n.name) # the class's own method shadows a top-level def of the same name
+      elsif @klass && n.receiver.nil? && (method = @klass.find_method(n.name)) # an implicit self call shadows a top-level def
         me = @name_pfx ? @locals.fetch(:"#{@name_pfx}self") : @locals.fetch(:self)
-        emit(:call, [@klass.find_method(n.name), me, *method_args(@klass.find_method(n.name), args, me)])
+        overridden = @classes.each_value.any? do |k|
+          c = k.superclass
+          c = c.superclass while c && !c.equal?(@klass)
+          c && k.find_method(n.name) != method
+        end
+        if overridden
+          emit(:mcall, [n.name, me, *object_args(n, args, @klass, me)])
+        else
+          emit(:call, [method, me, *method_args(method, args, me)])
+        end
       elsif @klass && args.empty? && n.receiver.nil? && (iv = @klass.find_reader(n.name))
         if @classes.each_value.any? { |k| k.methods.key?(n.name) && (c = k.superclass; c = c.superclass while c && !c.equal?(@klass); c) } # a descendant overrides the reader with a def: dispatch
           emit(:mcall, [n.name, me_val])
@@ -3123,8 +3756,43 @@ module Indus
     end
 
     # raw memory / addresses for the collector (lib/indus/rt/gc.rb)
+    def allocate_instance(klass)
+      if klass.allocation_refusal
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [klass.allocation_refusal])])
+        refusal.load_refusal = klass.allocation_refusal
+        return refusal
+      end
+      object = emit(:onew, [klass])
+      if klass.native_allocator
+        allocator = klass.find_method(klass.native_allocator)
+        raise "missing native allocation method #{klass.native_allocator}" unless allocator && allocator.params.size == 1
+        definition = @defs_by_func[allocator]
+        arena_owner = klass.native_origin if native_registry&.arena_class?(klass.native_origin)
+        owner = arena_owner || klass.name
+        unless definition.is_a?(Prism::DefNode) && definition.name == klass.native_allocator && allocator.name == :"#{owner}##{klass.native_allocator}" && !allocator.shadowed
+          raise Native::Error, "native allocation method replaced: #{klass.name}"
+        end
+        if arena_owner && definition.location.slice.strip != native_registry.arena_stage_source(arena_owner).strip
+          raise Native::Error, "native arena allocation stage replaced: #{klass.name}"
+        end
+        emit(:call, [allocator, object])
+        object.native_allocated = true
+      end
+      object
+    end
+
     def intrinsic(name, args)
       case name
+      when :__rational_alloc
+        definition = @defs_by_func[@f]
+        unless args.size == 2 && @f.name == :__rational_new2 && definition &&
+            definition.send(:source).equal?(@ast.send(:source)) && definition.location.end_line <= (Lower.prelude_lines || 0)
+          raise "canonical Rational allocation requires the core private factory"
+        end
+        values = args.map { expr(_1) }
+        value = emit(:onew, [@classes.fetch(:Rational)])
+        values.each_with_index { |operand, index| emit(:fld_set, [value, index, operand]).value_initialization = true }
+        value
       when :__handle then emit(:handle, [expr(args[0])]) # a container's address as an integer (raw memory below)
       when :__ld then emit(:rawld, [expr(args[0])])
       when :__ld32 then emit(:rawld32, [expr(args[0])])
@@ -3145,6 +3813,131 @@ module Indus
       when :__hkey_p then emit(:hkey, [expr(args[0]), expr(args[1])])
       when :__hset_raw then emit(:hset_raw, [expr(args[0]), expr(args[1]), expr(args[2])]) # store into a hash in its own representation (tagged key/value unboxed), no widening
       # the five file primitives, libc in-process (a standalone binary needs the syscalls; refused until then)
+      when :__native_managed_call
+        unless native_registry && args.first.is_a?(Prism::SymbolNode)
+          raise "managed source call requires explicit registry and exact Symbol/arity"
+        end
+        operation = native_registry.fetch_managed(args.first.unescaped.to_sym)
+        name, parameters = Native::MANAGED_FACTORIES.fetch(operation)
+        raise "managed source call arity mismatch" unless args.size == parameters.size + 1
+        factory = demand(name)
+        definition = @defs_by_func[factory]
+        unless definition && definition.send(:source).equal?(@ast.send(:source)) && definition.location.end_line <= (Lower.prelude_lines || 0)
+          raise "managed source call requires canonical core factory, not a replacement"
+        end
+        emit(:call, [factory, *args.drop(1).map { expr(_1) }])
+      when :__native_permanent_register
+        raise "permanent root requires exact registered Symbol/value" unless native_registry && args.size == 2 && args.first.is_a?(Prism::SymbolNode)
+        root = native_registry.fetch_permanent_root(args.first.unescaped.to_sym)
+        value = expr(args[1]) # snapshot the VALUE, never an address of the source variable
+        guard = Prism.parse('raise "permanent source root already registered" if true').value.statements.body.first
+        active = emit(:gget, [root.active_slot])
+        saved = @locals[:__permanent_active]
+        @locals[:__permanent_active] = active
+        predicate = Prism.parse('__permanent_active = 0; __permanent_active != 0').value.statements.body.last
+        expr(guard.copy(predicate: predicate))
+        saved ? @locals[:__permanent_active] = saved : @locals.delete(:__permanent_active)
+        emit(:gset, [root.slot, value]).permanent_root = root
+        emit(:gset, [root.active_slot, const(1)])
+        value
+      when :__native_singleton_removed, :__native_tombstone_fatal
+        unless native_registry && args.size == 1 && args.first.is_a?(Prism::SymbolNode)
+          raise "singleton tombstone intrinsic requires registered key"
+        end
+        tombstone = native_registry.fetch_singleton_undef(args.first.unescaped.to_sym)
+        if name == :__native_singleton_removed
+          return emit(:cmp, [emit(:gget, [tombstone.active_slot]), const(0)], :ne)
+        end
+        parent = @classes[tombstone.owner]&.superclass
+        method = nil
+        while parent && !method
+          method = native_registry.deferred_method_for(parent.name, :singleton, tombstone.name)
+          parent = parent.superclass
+        end
+        raise "singleton fatal refusal requires deferred ancestor source binding" unless method
+        message = "native method unavailable: #{method.owner}.#{method.name} (#{method.source_function}) via #{tombstone.owner}.#{tombstone.name} before singleton undef"
+        emit(:call, [demand(:__native_fatal_unavailable), emit(:sconst, [message])])
+      when :__native_fatal_unavailable
+        raise "native fatal refusal helper is private"
+      when :__native_method_unavailable
+        unless native_registry && args.size == 1 && args.first.is_a?(Prism::SymbolNode)
+          raise "deferred method body requires registered key"
+        end
+        method = native_registry.fetch_deferred_method(args.first.unescaped.to_sym)
+        definition = @defs_by_func[@f]
+        # Inherited singleton definitions preserve the original source binding.
+        raise "deferred method body source replacement unsupported" unless @native_deferred_defs[definition].equal?(method)
+        message = "native method unavailable: #{method.owner}#{method.kind == :singleton ? '.' : '#'}#{method.name} (#{method.source_function})"
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+        refusal.load_refusal = message
+        refusal
+      when :__native_method_register
+        unless native_registry && args.size == 2 && args.first.is_a?(Prism::SymbolNode)
+          raise "method registration requires registered key and native callback word"
+        end
+        method = native_registry.fetch_deferred_method(args.first.unescaped.to_sym)
+        raise "method owner must be a declared namespace" unless @classes[method.owner] || @modules.include?(method.owner)
+        pointer = expr(args[1])
+        registry_slot_check(method.active_slot, "native method already registered", true)
+        previous = @locals[:__method_pointer]
+        begin
+          @locals[:__method_pointer] = pointer
+          predicate = Prism.parse('__method_pointer = 0; __method_pointer == 0').value.statements.body.last
+          guard = Prism.parse('raise TypeError, "NULL native method callback" if true').value.statements.body.first
+          expr(guard.copy(predicate: predicate))
+        ensure
+          previous ? @locals[:__method_pointer] = previous : @locals.delete(:__method_pointer)
+        end
+        emit(:gset, [method.slot, pointer]).method_registration = method
+        emit(:gset, [method.active_slot, const(1)])
+        nil_const
+      when :__native_singleton_undef
+        unless native_registry && args.size == 1 && args.first.is_a?(Prism::SymbolNode)
+          raise "singleton undef requires registered key"
+        end
+        tombstone = native_registry.fetch_singleton_undef(args.first.unescaped.to_sym)
+        raise "singleton undef owner must be a declared class" unless @classes[tombstone.owner]
+        registry_slot_check(tombstone.active_slot, "native singleton undef already applied", true)
+        emit(:gset, [tombstone.active_slot, const(1)])
+        nil_const
+      when :__native_allocator_register
+        unless native_registry && args.size == 2 && args.first.is_a?(Prism::SymbolNode)
+          raise "allocator registration requires registered key and native callback word"
+        end
+        allocator = native_registry.fetch_unavailable_allocator(args.first.unescaped.to_sym)
+        klass = @classes.fetch(allocator.owner) { raise "allocator owner must be a declared class" }
+        raise "allocator class contract mismatch" unless klass.allocation_refusal
+        pointer = expr(args[1])
+        registry_slot_check(allocator.active_slot, "native allocator already registered", true)
+        previous = @locals[:__allocator_pointer]
+        @locals[:__allocator_pointer] = pointer
+        predicate = Prism.parse('__allocator_pointer = 0; __allocator_pointer == 0').value.statements.body.last
+        guard = Prism.parse('raise TypeError, "NULL native allocator callback" if true').value.statements.body.first
+        expr(guard.copy(predicate: predicate))
+        previous ? @locals[:__allocator_pointer] = previous : @locals.delete(:__allocator_pointer)
+        emit(:gset, [allocator.slot, pointer]).allocator_registration = allocator
+        emit(:gset, [allocator.active_slot, const(1)])
+        nil_const
+      when :__native_const_register
+        unless native_registry && args.size == 3 && args[0].is_a?(Prism::SymbolNode) && args[1].is_a?(Prism::SymbolNode)
+          raise "managed constant requires exact registered owner/name/value"
+        end
+        constant = native_registry.fetch_managed_const(args[0].unescaped.to_sym, args[1].unescaped.to_sym)
+        raise "managed constant owner must be a declared namespace" unless @classes[constant.owner] || @modules.include?(constant.owner)
+        value = expr(args[2])
+        managed_constant_check(constant, "managed constant already registered", true)
+        emit(:gset, [constant.root.slot, value]).permanent_root = constant.root
+        begin
+          @managed_constant_store = true
+          emit(:gset, [constant.slot, value]).permanent_root = constant.root
+        ensure
+          @managed_constant_store = false
+        end
+        emit(:gset, [constant.root.active_slot, const(1)])
+        value
+      when :__native_permanent_value
+        raise "permanent root read requires exact registered Symbol" unless native_registry && args.size == 1 && args.first.is_a?(Prism::SymbolNode)
+        emit(:gget, [native_registry.fetch_permanent_root(args.first.unescaped.to_sym).slot])
       when :__native_word_get, :__native_word_set
         raise "native words require an explicit registry" unless native_registry
         raise "native words require an instance method" unless @klass && @f.cls == @klass
@@ -3161,6 +3954,13 @@ module Indus
           emit(:fld_set, [me_val, index, value])
           value
         end
+      when :__native_unavailable, :__compiler_unavailable
+        raise "native refusal needs an explicit registry" if name == :__native_unavailable && !native_registry
+        raise "compiler refusal needs one literal description" unless args.size == 1 && args.first.is_a?(Prism::StringNode)
+        message = name == :__native_unavailable ? "unsupported native operation: #{args.first.unescaped}" : args.first.unescaped
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+        refusal.load_refusal = message
+        refusal
       when :__native_callback
         raise "native callbacks require an explicit registry" unless native_registry
         unless args.size == 1 && args.first.is_a?(Prism::SymbolNode)
@@ -3168,6 +3968,13 @@ module Indus
         end
         callback = native_registry.fetch_callback(args.first.unescaped.to_sym)
         emit(:adrlbl, [callback.fetch(:label)])
+      when :__native_root_address
+        raise "native roots require an explicit registry" unless native_registry
+        unless args.size == 1 && args.first.is_a?(Prism::SymbolNode)
+          raise "native root address needs one literal binding Symbol"
+        end
+        root = native_registry.fetch_root(args.first.unescaped.to_sym)
+        emit(:gget, [root.slot])
       when :__native_root_allocate
         raise "native roots require an explicit registry" unless native_registry
         raise "native roots need a literal binding Symbol" unless args.first.is_a?(Prism::SymbolNode)
@@ -3193,7 +4000,15 @@ module Indus
       when :__sys_close then emit(:sys, [:close, expr(args[0])])
       when :__sys_unlink then emit(:sys, [:unlink, expr(args[0])])
       when :__sys_exit
-        if @f.name != :__uncaught && native_registry&.roots&.any?
+        if native_registry&.roots&.any? && @f.name == :__native_fatal_unavailable
+          definition = @defs_by_func[@f]
+          unless definition && definition.send(:source).equal?(@ast.send(:source)) && definition.location.end_line <= (Lower.prelude_lines || 0)
+            raise "native fatal exit requires trusted core source"
+          end
+          # Fatal refusal cannot unwind main's ensure. Run the same exactly-once
+          # reverse-order native root cleanup explicitly before exiting.
+          native_registry.roots.reverse_each { expr(native_root_cleanup(_1)) }
+        elsif @f.name != :__uncaught && native_registry&.roots&.any?
           raise "native root cleanup does not support direct process exit"
         end
         emit(:sys, [:exit, expr(args[0])])
@@ -3302,6 +4117,14 @@ module Indus
     # spliced at each yield. Callee locals live in the caller's @locals map
     # under prefixed keys, so loop phis cover both scopes uniformly.
     def block_call(n, args)
+      lower_block_call(n, args)
+    rescue UnprovenYield => error
+      refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [error.message])])
+      refusal.load_refusal = error.message
+      refusal
+    end
+
+    def lower_block_call(n, args)
       blk = n.block
       # x.then { |v| body } / x.tap { |v| body }: the block inlined with v bound to x
       if %i[then yield_self].include?(n.name) && n.receiver && blk.is_a?(Prism::BlockArgumentNode) && blk.expression.is_a?(Prism::SymbolNode) && args.empty?
@@ -3902,7 +4725,7 @@ module Indus
           @locals[:"#{pfx}#{params[0]}"] = pair
         else
           @locals[:"#{pfx}#{params[0]}"] = key if params[0]
-          @locals[:"#{pfx}#{params[1]}"] = val if params[1]
+          @locals[:"#{pfx}#{params[1]}"] = val if params[1] && params[1] != [:discard]
         end
         @map_target = [outv, i] if map
       end
@@ -3952,10 +4775,11 @@ module Indus
       if ps.size >= 2 # |(a, b), x| : the k-th parameter takes el[k]; a nested list destructures that element; |a, *r| takes the rest
         if (et = kind_of_value(el)) != :array && !(el.ty.nil? && el.op == :aget) && el.ty && el.ty != :dyn # a scalar element with several parameters: the first takes it, the rest are nil
           @locals[:"#{pfx}#{ps[0]}"] = el if ps[0].is_a?(Symbol)
-          ps[1..].each { |pn| @locals[:"#{pfx}#{pn.is_a?(Array) ? pn[1] : pn}"] = pn.is_a?(Array) && pn[0] == :rest ? pack_values([]) : nil_const }
+          ps[1..].reject { _1 == [:discard] }.each { |pn| @locals[:"#{pfx}#{pn.is_a?(Array) ? pn[1] : pn}"] = pn.is_a?(Array) && pn[0] == :rest ? pack_values([]) : nil_const }
           return
         end
         ps.each_with_index do |pn, k|
+          next if pn == [:discard]
           if pn.is_a?(Array) && pn[0] == :rest then @locals[:"#{pfx}#{pn[1]}"] = emit(:mcall, [:drop, el, const(k)])
           elsif pn.is_a?(Array) && pn[0] == :opt then @locals[:"#{pfx}#{pn[1]}"] = emit(:idx, [el, const(k)])
           elsif pn.is_a?(Array) then sub = emit(:idx, [el, const(k)]); pn.each_with_index { |nm, j| @locals[:"#{pfx}#{nm}"] = emit(:idx, [sub, const(j)]) }
@@ -4007,8 +4831,8 @@ module Indus
       # never inherit an unrelated class's entry from the legacy name table.
       global = @yielders[name]
       return global if receiver.nil? && global && global[0].nil? && !global[2]
-      if kind.nil? && receiver && (@class_yielders || {}).keys.any? { |(_, method)| method == name }
-        raise "ambiguous yielding method #{name}: receiver class is not known"
+      if kind.nil? && receiver && (@class_yielders || {}).keys.any? { |(owner, method)| candidate = @classes[owner]; method == name && !(candidate && candidate.native_origin && !candidate.native_allocator) }
+        raise UnprovenYield, "ambiguous yielding method #{name}: receiver class is not known"
       end
       nil
     end
@@ -4098,6 +4922,7 @@ module Indus
       out = ps.requireds.map { |r| r.respond_to?(:name) ? r.name : r.lefts.map { |l| l.respond_to?(:name) ? l.name : l.lefts.map(&:name) } }
       out += ps.optionals.map { |o| [:opt, o.name, o.value] }
       out << [:rest, ps.rest.name || :__rest] if ps.rest.is_a?(Prism::RestParameterNode)
+      out << [:discard] if ps.rest.is_a?(Prism::ImplicitRestNode) # |a,| still requests destructuring
       out += ps.posts.map(&:name) if ps.respond_to?(:posts) && ps.posts
       raise "keyword rest in an inlined block: not supported" if ps.keyword_rest
       out += ps.keywords.map { |kp| [:keyword, kp.name, kp.respond_to?(:value) ? kp.value : nil] }
@@ -4118,6 +4943,7 @@ module Indus
         when Symbol then @locals[:"#{pfx}#{p}"] = vals[k] || nil_const; k += 1
         when Array
           case p[0]
+          when :discard then k += 1 # shape participates in auto-splatting, but binds no local
           when :rest
             rest = vals[k..] || []
             @locals[:"#{pfx}#{p[1]}"] = pack_values(rest); k += rest.size
@@ -4883,7 +5709,10 @@ module Indus
         rv = n.receiver ? expr(n.receiver) : me_val
         return emit(:mcall, [n.name, rv, *method_args(mf, args, rv), bv])
       end
-      raise "block argument to #{n.name}: not supported"
+      message = "block argument to #{n.name}: not supported"
+      refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+      refusal.load_refusal = message
+      refusal
     end
 
     # the argument counts of the yields in a def body
@@ -4958,10 +5787,12 @@ module Indus
         inner = unbound_method_of(node.receiver, node.arguments.arguments[0]) and return inner
       end
       return nil unless node.name == :instance_method && node.receiver.is_a?(Prism::ConstantReadNode) && @classes[node.receiver.name] && node.arguments&.arguments&.first.is_a?(Prism::SymbolNode) && obj
+      klass = @classes[node.receiver.name]
+      raise Native::Error, "native unbound methods are unsupported: #{klass.name}" if klass.native_origin
       [node.receiver.name, node.arguments.arguments.first.unescaped.to_sym, obj]
     end
 
-    PRELUDE_CLASSES = %i[Exception StandardError RuntimeError ArgumentError TypeError NameError NoMethodError ZeroDivisionError IndexError KeyError StopIteration RangeError FloatDomainError DomainError IOError FrozenError NotImplementedError ScriptError NoMemoryError IndusThrow Fiber FiberError Set Regexp MatchData Struct Comparable Enumerable Encoding].freeze
+    PRELUDE_CLASSES = %i[Exception StandardError RuntimeError ArgumentError TypeError NameError NoMethodError ZeroDivisionError IndexError KeyError StopIteration RangeError FloatDomainError DomainError IOError FrozenError NotImplementedError ScriptError LoadError NoMemoryError IndusThrow Fiber FiberError Set Regexp MatchData Struct Comparable Enumerable Encoding].freeze
     def prelude_class?(k) = PRELUDE_CLASSES.include?(k.name) || k.name.to_s.start_with?("__")
 
     def has_const?(name) # Klass::X or a top-level X

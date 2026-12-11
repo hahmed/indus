@@ -51,17 +51,127 @@ module Indus
     end
 
     Root = Struct.new(:key, :allocator, :release_key, :slot, keyword_init: true)
+    PermanentRoot = Struct.new(:key, :type, :slot, :active_slot, keyword_init: true)
+    MANAGED_FACTORIES = {
+      rational_new2: [:__rational_new2, [:int, :int].freeze].freeze,
+      permanent_usascii_string: [:__source_usascii_string, [:str].freeze].freeze,
+      permanent_freeze_string: [:__source_permanent_freeze_string, [:str].freeze].freeze,
+      permanent_freeze_string_array: [:__source_permanent_freeze_array, [[:arr, :str].freeze].freeze].freeze,
+    }.freeze
+    DeferredMethod = Struct.new(:key, :owner, :name, :kind, :arity, :visibility, :source_function, :callback_key, :slot, :active_slot, keyword_init: true)
+    SingletonUndef = Struct.new(:key, :owner, :name, :active_slot, keyword_init: true)
+    UnavailableAllocator = Struct.new(:key, :owner, :source_function, :callback_key, :slot, :active_slot, keyword_init: true)
+    ManagedConst = Struct.new(:owner, :name, :slot, :root, keyword_init: true)
     Feature = Struct.new(:path, :source, keyword_init: true)
 
     class Registry
       def initialize
+        @class_contracts = {}
+        @arena_classes = {}
+        @reference_methods = {}
         @features = {}
         @callbacks = {}
         @word_layouts = {}
         @roots = {}
         @bindings = {}
+        @managed_bindings = {}
+        @permanent_roots = {}
+        @managed_consts = {}
+        @unavailable_allocators = {}
+        @deferred_methods = {}
+        @deferred_method_targets = {}
+        @singleton_undefs = {}
+        @singleton_undef_targets = {}
         @sealed = false
       end
+
+      # Source-imported C API operations execute as ordinary managed IR calls.
+      # Deliberately NOT a callback address or a native VALUE ABI.
+      def managed_bind(key, operation:)
+        raise Error, "native registry is sealed" if @sealed
+        raise Error, "managed binding needs a unique Symbol" unless key.is_a?(Symbol) && !@managed_bindings.key?(key)
+        unless MANAGED_FACTORIES.key?(operation)
+          raise Error, "unsupported managed source operation"
+        end
+        @managed_bindings[key] = operation
+      end
+
+      def fetch_managed(key) = @managed_bindings.fetch(key) { raise Error, "unregistered managed source operation #{key}" }
+      def source_values? = @managed_bindings.values.any? { _1 != :rational_new2 }
+
+      def permanent_root(key, type:)
+        raise Error, "native registry is sealed" if @sealed
+        unless key.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(key.to_s) && !@permanent_roots.key?(key) && (%i[Rational int float str].include?(type) || type == [:arr, :str])
+          raise Error, "permanent root needs a unique identifier and supported value type"
+        end
+        @permanent_roots[key] = PermanentRoot.new(key: key, type: type.is_a?(Array) ? type.dup.freeze : type, slot: :"__native_permanent_#{key}", active_slot: :"__native_permanent_active_#{key}").freeze
+      end
+      def deferred_method(key, owner:, name:, kind:, arity:, visibility: :public, source_function:, callback_key:)
+        raise Error, "native registry is sealed" if @sealed
+        unless key.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(key.to_s) && !@deferred_methods.key?(key) &&
+            owner.is_a?(Symbol) && /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(owner.to_s) && name.is_a?(Symbol) &&
+            %i[singleton instance].include?(kind) && arity.is_a?(Integer) && arity >= -1 &&
+            %i[public private].include?(visibility) && source_function.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(source_function.to_s)
+          raise Error, "deferred method requires exact unique key/owner/name/kind/arity/visibility/source function"
+        end
+        target = [owner, kind, name].freeze
+        raise Error, "duplicate deferred method target" if @deferred_method_targets.key?(target)
+        raise Error, "method callback getter must return a native pointer" unless fetch(callback_key).result == :pointer
+        entry = DeferredMethod.new(key: key, owner: owner, name: name, kind: kind, arity: arity, visibility: visibility,
+          source_function: source_function, callback_key: callback_key, slot: :"__native_method_#{key}", active_slot: :"__native_method_active_#{key}").freeze
+        @deferred_methods[key] = @deferred_method_targets[target] = entry
+      end
+      def deferred_methods = @deferred_methods.values
+      def fetch_deferred_method(key) = @deferred_methods.fetch(key) { raise Error, "unregistered deferred method" }
+      def deferred_method_for(owner, kind, name) = @deferred_method_targets[[owner, kind, name]]
+
+      def singleton_undef(key, owner:, name:)
+        raise Error, "native registry is sealed" if @sealed
+        unless key.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(key.to_s) && !@singleton_undefs.key?(key) &&
+            owner.is_a?(Symbol) && /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(owner.to_s) && name.is_a?(Symbol)
+          raise Error, "singleton undef requires exact unique key/owner/name"
+        end
+        target = [owner, name].freeze
+        raise Error, "duplicate singleton undef target" if @singleton_undef_targets.key?(target)
+        entry = SingletonUndef.new(key: key, owner: owner, name: name, active_slot: :"__native_singleton_undef_active_#{key}").freeze
+        @singleton_undefs[key] = @singleton_undef_targets[target] = entry
+      end
+      def singleton_undefs = @singleton_undefs.values
+      def fetch_singleton_undef(key) = @singleton_undefs.fetch(key) { raise Error, "unregistered singleton undef" }
+      def singleton_undef_for(owner, name) = @singleton_undef_targets[[owner, name]]
+
+      # Source Init may install a native callback descriptor without admitting
+      # execution of its allocating body. The VM class then refuses allocation.
+      def unavailable_allocator(key, owner:, source_function:, callback_key:)
+        raise Error, "native registry is sealed" if @sealed
+        unless key.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(key.to_s) && !@unavailable_allocators.key?(key) &&
+            owner.is_a?(Symbol) && /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(owner.to_s) &&
+            source_function.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(source_function.to_s)
+          raise Error, "unavailable allocator requires exact unique key/owner/source function"
+        end
+        raise Error, "duplicate allocator owner" if @unavailable_allocators.values.any? { _1.owner == owner }
+        raise Error, "allocator callback getter must return a native pointer" unless fetch(callback_key).result == :pointer
+        @unavailable_allocators[key] = UnavailableAllocator.new(key: key, owner: owner, source_function: source_function, callback_key: callback_key,
+          slot: :"__native_allocator_#{key}", active_slot: :"__native_allocator_active_#{key}").freeze
+      end
+      def unavailable_allocators = @unavailable_allocators.values
+      def fetch_unavailable_allocator(key) = @unavailable_allocators.fetch(key) { raise Error, "unregistered unavailable allocator" }
+
+      def managed_const(owner, name, key:, type:)
+        raise Error, "native registry is sealed" if @sealed
+        unless owner.is_a?(Symbol) && owner != :Object && /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(owner.to_s) && name.is_a?(Symbol) && /\A[A-Z]\w*\z/.match?(name.to_s)
+          raise Error, "managed constant requires exact qualified owner and constant name"
+        end
+        slot = :"#{owner}::#{name}"
+        raise Error, "duplicate managed constant #{slot}" if @managed_consts.key?(slot)
+        root = permanent_root(key, type: type)
+        @managed_consts[slot] = ManagedConst.new(owner: owner, name: name, slot: slot, root: root).freeze
+      end
+      def managed_consts = @managed_consts.values
+      def managed_const_at(slot) = @managed_consts[slot.to_sym]
+      def fetch_managed_const(owner, name) = @managed_consts.fetch(:"#{owner}::#{name}") { raise Error, "unregistered managed constant" }
+      def permanent_roots = @permanent_roots.values
+      def fetch_permanent_root(key) = @permanent_roots.fetch(key) { raise Error, "unregistered permanent root #{key}" }
 
       def bind(key, library:, symbol:, arguments:, result:)
         raise Error, "native registry is sealed" if @sealed
@@ -90,6 +200,67 @@ module Indus
         @roots[key] = Root.new(key: key, allocator: allocator, release_key: release, slot: :"__native_root_#{key}").freeze
       end
 
+      def class_contracts = @class_contracts.dup.freeze
+      def reference_methods = @reference_methods.dup.freeze
+
+      def reference_instance_methods(owner, names:)
+        raise Error, "native registry is sealed" if @sealed
+        raise Error, "reference method schema needs a core class Symbol" unless %i[String Array Hash].include?(owner)
+        raise Error, "duplicate reference method schema: #{owner}" if @reference_methods.key?(owner)
+        raise Error, "reference methods need literal Symbol identities" unless names.is_a?(Array) && names.all? { _1.is_a?(Symbol) }
+        @reference_methods[owner] = names.uniq.freeze
+      end
+
+      # Imported native types cannot use the ordinary Ruby allocation protocol.
+      def imported_class(name, allocator: nil)
+        raise Error, "native registry is sealed" if @sealed
+        unless name.is_a?(Symbol) && /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(name.to_s)
+          raise Error, "native class needs a qualified identity Symbol"
+        end
+        raise Error, "duplicate native class #{name}" if @class_contracts.key?(name)
+        unless allocator.nil? || allocator.is_a?(Symbol) && allocator.to_s.start_with?("__native_allocate_")
+          raise Error, "native allocator needs a reserved method Symbol"
+        end
+        @class_contracts[name] = allocator
+      end
+
+      # Explicit C-owned arena membership, not a general allocation exemption.
+      # The factory's ownership is a trusted adapter obligation; no managed
+      # VALUE or pointer is admitted by this fixed native-word ABI.
+      def arena_class(name, root:, allocate:, word:, check: nil)
+        raise Error, "native registry is sealed" if @sealed
+        owner = @roots.fetch(root) { raise Error, "unregistered arena root #{root}" }
+        factory = fetch(allocate)
+        unless owner.allocator.arguments.empty? && factory.arguments == [:pointer] && factory.result == :pointer &&
+            factory.library.equal?(owner.allocator.library)
+          raise Error, "arena factory needs pointer(pointer) from its zero-argument root's owned library"
+        end
+        raise Error, "arena word needs an identifier Symbol" unless word.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(word.to_s)
+        unless check.nil? || check.is_a?(Symbol) && /\A__native_\w+\z/.match?(check.to_s)
+          raise Error, "arena allocation check needs a reserved method Symbol"
+        end
+        imported_class(name, allocator: :__native_allocate_from_arena)
+        @arena_classes[name] = { root: owner, allocate: allocate, word: word, check: check }.freeze
+      end
+
+      def arena_stage_source(name)
+        contract = @arena_classes.fetch(name)
+        root, allocate, word, check = contract.values_at(:root, :allocate, :word, :check)
+        check_source = check ? "#{check}(__native_root_address(#{root.key.inspect}))\n" : ""
+        <<~RUBY
+          def __native_allocate_from_arena
+            if __native_root_address(#{root.key.inspect}) == 0
+              __native_root_allocate(#{root.key.inspect})
+            end
+            address = __native_call(#{allocate.inspect}, __native_root_address(#{root.key.inspect}))
+            #{check_source}raise "native arena allocation failed" if address == 0
+            __native_word_set(#{word.inspect}, address)
+          end
+        RUBY
+      end
+
+      def arena_class?(name) = @arena_classes.key?(name)
+
       # An explicit compiler adapter, never a CRuby extension initializer.
       def feature(name, path:)
         raise Error, "native registry is sealed" if @sealed
@@ -104,7 +275,49 @@ module Indus
         raise Error, "native feature adapter unavailable: #{error.message}"
       end
 
+      def feature_alias(name, of:)
+        raise Error, "native registry is sealed" if @sealed
+        unless name.is_a?(String) && /\A(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\z/.match?(name)
+          raise Error, "native feature alias needs an exact relative extensionless name"
+        end
+        raise Error, "duplicate native feature #{name}" if @features.key?(name)
+        target = @features[of] or raise Error, "native feature alias needs a registered target"
+        @features[name.dup.freeze] = target
+      end
+
       def find_feature(name) = @features[name]
+
+      def validate_allocations(funcs, classes)
+        @class_contracts.each_key do |name|
+          raise Error, "native class was not declared: #{name}" unless classes[name]
+        end
+        counts = Hash.new(0)
+        funcs.each do |function|
+          function.all.each do |instruction|
+            next unless instruction.op == :onew && (klass = instruction.args[0]).native_origin
+            arena = arena_class?(klass.native_origin)
+            unless klass.native_allocator && instruction.native_allocated && (arena || function.name == :main && klass.name == klass.native_origin)
+              raise Error, "native allocation unavailable or lifetime unproved: #{klass.name}"
+            end
+            counts[klass.native_origin] += 1
+            raise Error, "native run-owned class has multiple allocation sites: #{klass.name}" if !arena && counts[klass.native_origin] > 1
+            pending = arena ? [] : instruction.block.succs.dup
+            visited = []
+            until pending.empty?
+              block = pending.pop
+              raise Error, "native run-owned allocation occurs in a loop: #{klass.name}" if block.equal?(instruction.block)
+              next if visited.include?(block)
+              visited << block
+              pending.concat(block.succs)
+            end
+            allocator = klass.find_method(klass.native_allocator)
+            initializer = klass.find_method(:initialize)
+            if allocator.versions&.any? || initializer&.versions&.any? || funcs.any? { |f| f.all.any? { _1.op == :seam } }
+              raise Error, "native allocation with method mutation is unsupported: #{klass.name}"
+            end
+          end
+        end
+      end
 
       def callbacks = @callbacks.values
       def fetch_callback(key) = @callbacks.fetch(key) { raise Error, "unregistered native callback #{key.inspect}" }
@@ -144,11 +357,22 @@ module Indus
       # No close API: a unit must never outlive its function addresses.
       def seal
         @sealed = true
+        @class_contracts.freeze
+        @arena_classes.freeze
+        @reference_methods.freeze
         @features.freeze
         @callbacks.freeze
         @word_layouts.freeze
         @bindings.freeze
         @roots.freeze
+        @managed_bindings.freeze
+        @permanent_roots.freeze
+        @managed_consts.freeze
+        @unavailable_allocators.freeze
+        @deferred_methods.freeze
+        @deferred_method_targets.freeze
+        @singleton_undefs.freeze
+        @singleton_undef_targets.freeze
         freeze
       end
     end

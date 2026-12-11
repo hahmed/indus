@@ -37,6 +37,7 @@ module Indus
     WORDS = %i[int int? bool sym nil].freeze
     def self.same_representation?(x, y)
       return true if x.nil? || y.nil? || x == y
+      return false if big?(x) != big?(y) # limbs are not exposed Array elements
       return true if WORDS.include?(x) && WORDS.include?(y)
       return true if classes_of(x) && classes_of(y) # objects: pointers with a class id in the header when they meet
       return true if (x == :str || x == :strbuf) && (y == :str || y == :strbuf)
@@ -44,8 +45,22 @@ module Indus
       false
     end
     def self.join_elem(a, b)
+      # An Integer and an Array in a Ruby container are distinct values, even
+      # when both happen to use integer-array storage internally.
+      return :dyn if (big?(a) && arr(b) && !big?(b)) || (big?(b) && arr(a) && !big?(a))
       return :dyn if (a == :int && b == :float) || (a == :float && b == :int)
       join(a, b)
+    end
+    # Output arrays in the original Big library contain private limb storage,
+    # even when one stored value comes from an allocation and another from a call.
+    def self.join_storage(f, a, b)
+      if arr(a) && arr(b) && @lower&.big_limb_function?(f) &&
+          ((big?(a[1]) && arr(b[1]) && [nil, :int, :int?].include?(b[1][1])) ||
+           (big?(b[1]) && arr(a[1]) && [nil, :int, :int?].include?(a[1][1])))
+        [:arr, join(a[1], b[1])]
+      else
+        join(a, b)
+      end
     end
     def self.dynable?(t) = %i[int int? float str bool sym nil lambda].include?(t) || arr(t) || hsh(t) || poly?(t) || (t.is_a?(Symbol) && @classes&.[](t))
     def self.classes_of(t)
@@ -55,6 +70,77 @@ module Indus
     def self.poly?(t) = t.is_a?(Array) && t[0] == :poly
     def self.prelude?(f) = f.name.to_s.start_with?("__") && !f.name.to_s.start_with?("__lambda") # the runtime's functions (not a user's closure)
     def self.of(f, v) = v.op == :param ? f.ptypes[f.params.index(v)] : v.ty
+
+    # Only reachable, settled bodies have argument contracts. An uncalled native
+    # method's parameters are legitimately untyped, not implicitly C integers.
+    def self.validate_native(funcs, classes)
+      funcs.each do |function|
+        function.all.each do |instruction|
+          if instruction.op == :pcall && !classes_of(of(function, instruction.args[1]))
+            raise "object dispatch requires a naturally object-typed receiver in #{function.name}"
+          end
+          if instruction.identity_cmp && function.ptypes&.all?
+            left, right = instruction.args.map { of(function, _1) }
+            unless instruction.op == :cmp && classes_of(left) && (classes_of(right) || right == :nil)
+              raise "Object super == identity representation unsupported: #{left.inspect}, #{right.inspect}"
+            end
+          end
+          if (method = instruction.method_registration)
+            pointer = instruction.args[1]
+            while pointer.op == :nop || pointer.op == :unbox
+              pointer = pointer.args[0]
+            end
+            unless of(function, instruction.args[1]) == :int && pointer.op == :native_call &&
+                pointer.args[0].equal?(@lower.native_registry.fetch(method.callback_key))
+              raise "deferred method callback must be the registered native source pointer getter"
+            end
+          end
+          if (allocator = instruction.allocator_registration)
+            pointer = instruction.args[1]
+            while pointer.op == :nop || pointer.op == :unbox
+              pointer = pointer.args[0]
+            end
+            unless of(function, instruction.args[1]) == :int && pointer.op == :native_call &&
+                pointer.args[0].equal?(@lower.native_registry.fetch(allocator.callback_key))
+              raise "allocator callback must be the registered native source pointer getter"
+            end
+          end
+          if instruction.permanent_root
+            expected = instruction.permanent_root.type
+            actual = of(function, instruction.args[1])
+            raise "permanent root value type mismatch: expected #{expected}, got #{actual.inspect}" unless actual == expected
+          end
+          if @lower&.native_registry&.source_values? && !%i[__source_usascii_string __str_dup __arr_dup].include?(function.name)
+            copying = instruction.op == :sdup || instruction.op == :call && %i[__str_dup __arr_dup].include?(instruction.args[0].name)
+            raise "copying source-initializer String/Array values unsupported" if copying
+          end
+          if instruction.op == :call
+            callee = instruction.args[0]
+            contract = Native::MANAGED_FACTORIES.values.find { _1[0] == callee.name }
+            if contract && callee.name != :__rational_new2
+              actual = instruction.args.drop(1).map { of(function, _1) }
+              raise "source value argument contract mismatch: #{actual.inspect}" unless actual == contract[1]
+            end
+          end
+          if instruction.op == :native_call
+            instruction.args.drop(1).each do |operand|
+              type = of(function, operand)
+              raise "native operands must be exactly :int, got #{type.inspect} in #{function.name}" unless type == :int
+            end
+          elsif %i[fld_set fld_set_i].include?(instruction.op)
+            owners = classes_of(of(function, instruction.args[0])) || []
+            if owners.any? { classes[_1].immutable }
+              unless instruction.value_initialization && instruction.op == :fld_set && of(function, instruction.args[2]) == :int
+                raise "immutable canonical value mutation or non-Integer initialization unsupported"
+              end
+            end
+            if owners.any? { |owner| classes[owner].native_words.value?(instruction.args[1]) } && of(function, instruction.args[2]) != :int
+              raise "native word stores require an unboxed Integer"
+            end
+          end
+        end
+      end
+    end
 
     # Readiness for irreversible representation choices, not ordinary inference.
     # A known type alone is not proof: calls, fields, elements and phis may widen.
@@ -152,9 +238,25 @@ module Indus
           rt = group.map(&:rtype).reduce { |a, b| join(a, b) }
           group.each { |g| (g.rtype = rt; changed = true) if rt && g.rtype != rt }
         end
-        set = ->(cur, nt, &w) { (w.call(join(cur, nt)); changed = true) if nt && join(cur, nt) != cur }
         funcs.each do |f|
+          set = ->(cur, nt, &w) { (w.call(join_storage(f, cur, nt)); changed = true) if nt && join_storage(f, cur, nt) != cur }
           f.all.each do |i|
+            if (original = i.nil_index) && (current = of(f, original[1][0])) && current != :nil
+              i.op, i.args = original; i.ty = nil; i.assumed = nil; i.nil_index = nil
+              invalidate_settlement!; changed = true; next
+            end
+            if (original = i.guard_narrowing) && (current = of(f, original[0])) && current != i.assumed[1][1]
+              i.op = :unbox; i.args = original; i.ty = nil; i.assumed = nil; i.load_refusal = nil; i.guard_narrowing = nil
+              invalidate_settlement!; changed = true; next
+            end
+            # A settled String index can be invalidated by later helper discovery.
+            # Reopen the operation, not its proof: downstream flows widen again,
+            # and every other irreversible assumption is still checked below.
+            if reopen_string_index(f, i)
+              invalidate_settlement!
+              changed = true
+              next
+            end
             # a value entering a slot whose type is wider than its own: two representation
             # changes happen at the value's *origin*, so a slot never mixes representations
             # int -> Bignum coercions are inserted here, inside the fixpoint: the call names a
@@ -201,25 +303,20 @@ module Indus
               # another container): the tag promises tagged elements, so a copy that has them goes
               # instead. Inserted here, during typing, so the copier is typed like any other call.
               dyn_shaped = dest == :dyn || (arr(dest) && dest[1] == :dyn) || (hsh(dest) && dest[1] == :dyn && dest[2] == :dyn)
-              if dyn_shaped && (vt = of(f, v)).is_a?(Array) && %i[hval_at hkey_at aget hget apop fld_get gget].include?(v.op) &&
+              # BIG's array shape is a private limb representation, not an
+              # exposed container. Copying it both corrupts the tag and makes
+              # the copier's dyn argument demand another copy every round.
+              if dyn_shaped && (vt = of(f, v)).is_a?(Array) && !big?(vt) &&
+                 %i[hval_at hkey_at aget hget apop fld_get gget].include?(v.op) &&
                  (arr(vt) && vt[1] && vt[1] != :dyn || hsh(vt) && vt[1] && (vt[1] != :dyn || vt[2] != :dyn))
+                next unless @settled && !provisional?(f, v)
                 cp = Inst.new(:call, [fn(arr(vt) ? :__box_elems_arr : :__box_elems_hash), v])
+                assume_type(f, cp, v)
                 cp.ty = arr(vt) ? [:arr, :dyn] : [:hash, :dyn, :dyn]
                 cp.block = i.block; i.block.insts.insert(i.block.insts.index(i), cp)
                 swap_operand(i, v, cp); changed = true
               end
               changed = true if dest == :strbuf && of(f, v) == :str && make_cell(f, v, i)
-            end
-            if @settled && i.op == :fld_set
-              owners = classes_of(of(f, i.args[0])) || []
-              if owners.any? { |owner| @classes[owner].native_words.value?(i.args[1]) } && of(f, i.args[2]) != :int
-                raise "native word stores require an unboxed Integer"
-              end
-            end
-            if @settled && i.op == :native_call
-              i.args.drop(1).each do |operand|
-                raise "native operands must be exactly :int, got #{of(f, operand).inspect}" unless of(f, operand) == :int
-              end
             end
             if i.op == :raise && (t = of(f, i.args[0])) && join(@exc_type, t) != @exc_type then @exc_type = join(@exc_type, t); changed = true end
             bind(f, i) if i.op == :mcall
@@ -315,7 +412,7 @@ module Indus
               i.op = :eputs_str; i.args = [c]
             end
             # printing/inspecting by type is irreversible, so it waits for the types to settle (below)
-            if i.op == :cmp && !i.dyn_split && (t0 = of(f, i.args[0])) && (t0.is_a?(Symbol) && @classes[t0] || poly?(t0)) && (@settled || i.args[0].op != :fld_get) # a field read may still widen to dyn (`@v = self` from every class): wait for settle
+            if i.op == :cmp && !i.identity_cmp && !i.dyn_split && (t0 = of(f, i.args[0])) && (t0.is_a?(Symbol) && @classes[t0] || poly?(t0)) && (@settled || i.args[0].op != :fld_get) # a field read may still widen to dyn (`@v = self` from every class): wait for settle
               # comparing objects: an ordering is the class's own operator (Comparable from the prelude,
               # or user-defined); == / != too when the class defines ==, else identity
               has_eq = (classes_of(t0) || []).any? { @classes[_1].find_method(:==) }
@@ -513,6 +610,13 @@ module Indus
                     split_dyn_object(f, i, v, users) { |un, ib| m = Inst.new(:mcall, [:to_s, un]); m.block = ib; ib.insts << m; m }
                     i.op = :call; i.args = [fn(:__dyn_to_s), v]; i.ty = :str; changed = true
                   else i.op = :call; i.args = [fn(:__dyn_to_s), i.args[0]]; i.ty = :str; changed = true end
+                else
+                  if (cs = classes_of(t)) && cs.any? { @classes[_1].find_method(:to_s) }
+                    # Object conversions can discover calls and widen shared fields.
+                    # Bind them inside the fixpoint, not in final strings().
+                    i.op = :mcall; i.args = [:to_s, i.args[0]]; i.ty = nil
+                    bind(f, i); changed = true
+                  end
                 end
               end
               if %i[sappend scat bufappend lshift_or_append].include?(i.op) && of(f, i.args[1]) == :dyn && of(f, i.args[0]) != :dyn # must be a String at run time (a dyn receiver decides at run time)
@@ -549,7 +653,23 @@ module Indus
                 end
               end
               if i.op == :unbox && @settled && (ut = of(f, i.args[0])) && ut != :dyn && !poly?(ut) # a guard narrowed a value that was never tagged (an int? to Integer): the value itself
-                i.op = :nop; i.args = [i.args[0]]; i.ty = ut == :int? && i.ty == :int ? :int : ut; changed = true
+                wanted = i.args[1]
+                compatible = ut == wanted || ut == :int? && wanted == :int ||
+                  ut == :strbuf && wanted == :str || arr(ut) && arr(wanted) && !big?(ut) && !big?(wanted) ||
+                  hsh(ut) && hsh(wanted) || classes_of(ut) && classes_of(wanted) &&
+                  classes_of(ut).all? { |name| classes_of(wanted).any? { ancestor?(@classes[name], _1) } }
+                if compatible
+                  i.op = :nop; i.args = [i.args[0]]; i.ty = ut == :int? && wanted == :int ? :int : ut
+                else
+                  i.guard_narrowing = i.args.dup
+                  assume_type(f, i, i.args[0])
+                  message = "incompatible type guard narrowing #{ut.inspect} to #{wanted.inspect}: not supported"
+                  string = Inst.new(:sconst, [message]); string.ty = :str; string.block = i.block
+                  i.block.insts.insert(i.block.insts.index(i), string)
+                  i.op = :call; i.args = [fn(:__raise_type_error), string]; i.ty = nil
+                  i.load_refusal = message
+                end
+                changed = true
               end
               if @settled && i.op == :hset && of(f, i.args[1]) == :str && !i.key_copied && !%i[sconst_ro scat sjoin itos sdup].include?(i.args[1].op) && !(i.args[1].op == :call && i.args[1].args[0].returns_fresh) # a String key: Ruby stores a frozen copy, so a later mutation of the variable does not reach the key
                 d = Inst.new(:sdup, [i.args[1]]); d.ty = :str; d.block = i.block; i.block.insts.insert(i.block.insts.index(i), d)
@@ -572,6 +692,15 @@ module Indus
                 i.op = :call; i.args = [fn(:__dyn_push), i.args[0], x]; i.ty = :dyn; changed = true
               end
               if %i[idx idx_set].include?(i.op) && of(f, i.args[0]) == :dyn && of(f, i.args[1]) # v[k] / v[k] = x on a tagged value: by tag at run time (string, array or hash)
+                if i.args.size != (i.op == :idx ? 2 : 3)
+                  message = "multi-argument indexing on a dynamic receiver: not supported"
+                  string = Inst.new(:sconst, [message]); string.ty = :str; string.block = i.block
+                  i.block.insts.insert(i.block.insts.index(i), string)
+                  i.op = :call; i.args = [fn(:__raise_type_error), string]; i.ty = nil
+                  i.load_refusal = message
+                  changed = true
+                  next
+                end
                 kt = of(f, i.args[1])
 
                 if kt != :int && kt != :int? && kt != :dyn # a non-integer key: a hash (a tagged key is decided at run time)
@@ -621,7 +750,7 @@ module Indus
               dyn_print(f, i) if %i[puts_v p_v print_v inspect_v].include?(i.op) && of(f, i.args[0]) == :dyn
               # irreversible: a scalar may still widen to :dyn (a string element becoming tagged), so scalars wait for
               # the settled round; containers and objects go as soon as their type is known
-              if @settled && i.op == :call && i.args[0].name.to_s.start_with?("__arr_flatten") && !i.args[0].name.to_s.include?("nested") &&
+              if @settled && i.op == :call && i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_flatten" &&
                  (at = of(f, i.args[1])) && arr(at) && at[1] && at[1] != :dyn # the elements are known: no tag test, no recursion
                 nested = i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_flatten" ? :__arr_flatten_nested_all : :__arr_flatten_nested
                 i.args[0] = fn(arr(at[1]) ? nested : :__arr_dup); i.ty = nil; i.bound_to = nil
@@ -637,6 +766,11 @@ module Indus
                   else assume_type(f, i, operand) end
                 end
               end
+            end
+            if i.op == :to_i && !i.strict && of(f, i.args[0]) == :dyn
+              # Discover and type the tagged conversion in the fixpoint, not
+              # in strings() after its callee's signature can no longer settle.
+              i.op = :call; i.args = [fn(:__dyn_to_i), i.args[0]]; i.ty = :int; changed = true
             end
             index(f, i) if i.op == :idx || i.op == :idx_set
             if standalone && (i.op == :libm || i.op == :pow && i.args.any? { of(f, _1) == :float }) # no libc: the Ruby libm
@@ -655,6 +789,21 @@ module Indus
             end
             bufferize(f, i) if i.ty == :strbuf && was != :strbuf # the cell now flows through this value (phi, call result, ...)
             case i.op
+            when :source_guard
+              receiver = i.args[0]
+              type = of(f, receiver)
+              next unless @settled && !provisional?(f, receiver)
+              assume_type(f, i, receiver)
+              if type == :str || arr(type)
+                handle = Inst.new(:handle, [receiver]); handle.ty = :int; handle.block = i.block
+                i.block.insts.insert(i.block.insts.index(i), handle)
+                i.op = :call; i.args = [fn(:__source_value_guard), handle]; i.ty = nil
+              elsif %i[int int? float sym bool nil].include?(type) || hsh(type) || classes_of(type)
+                i.op = :const; i.args = [0]; i.ty = :nil
+              else
+                raise "mutation through unsupported source-value representation: #{type.inspect}"
+              end
+              changed = true
             when :call
               callee = i.args[0]
               # a tagged value's inspect/to_s may belong to a user class behind the tag: once the classes that flow into
@@ -756,14 +905,14 @@ module Indus
               a, _, v = i.args
               nt = [:arr, of(f, v)]
               cur = of(f, a)
-              if of(f, v) && (cur.nil? || (arr(cur) && join(cur, nt) != cur))
+              if of(f, v) && (cur.nil? || (arr(cur) && join_storage(f, cur, nt) != cur))
                 a = a.args[0] while a.op == :aset # widen the container at its origin, so earlier stores see it too
                 if a.op == :call && a.args[0].is_a?(Func) && prelude?(a.args[0]) && !returned_param_index(a.args[0]) && arr(cur) && cur[1] && join(cur, nt)[1] == :dyn && !prelude?(f)
                   # a prelude result ([0.5] * n) given another kind of element: copied with tagged elements first (the callee's own body keeps its shape)
                   cp = Inst.new(:call, [fn(:__box_elems_arr), a]); cp.ty = [:arr, :dyn]; cp.block = a.block; a.block.insts.insert(a.block.insts.index(a) + 1, cp)
                   f.all.each { |u| swap_operand(u, a, cp) unless u.equal?(cp) }
                 else
-                  a.op == :param ? f.ptypes[f.params.index(a)] = join(cur, nt) : a.ty = join(cur, nt)
+                  a.op == :param ? f.ptypes[f.params.index(a)] = join_storage(f, cur, nt) : a.ty = join_storage(f, cur, nt)
                   if %i[aget hget hval_at].include?(a.op) && (pt = of(f, a.args[0])) # an array read out of a container (rows[i] << x): the parent's element type widens with it
                     jt = join(cur, nt)
                     npt = arr(pt) ? [:arr, join(pt[1], jt)] : hsh(pt) ? [:hash, pt[1], join(pt[2], jt)] : nil
@@ -903,6 +1052,15 @@ module Indus
         end
       end
       funcs.each { strings(_1) }
+      # Final class tests can become constants during strings(). Cut their
+      # branches before reachability/refusal checking, using final types only.
+      funcs.each do |f|
+        conditions = f.blocks.filter_map do |b|
+          term = b.term
+          term.args[0] if term&.op == :condbr && term.args[0].op == :const && term.args[0].ty == :bool
+        end
+        conditions.uniq.each { fold_branches_on(f, _1) }
+      end
     end
 
     # generic ops whose operands turned out to be strings
@@ -916,8 +1074,8 @@ module Indus
           sent = Inst.new(:const, [INT_NIL]); sent.ty = :int; sent.block = i.block; i.block.insts.insert(i.block.insts.index(i), sent)
           i.op = :cmp; i.args = [v, sent]; i.cond = cname == :NilClass ? :eq : :ne; i.ty = :bool; next
         end
-        if cname == :Numeric && !t.nil? && t != :dyn && !poly?(t) then i.op = :const; i.args = [%i[int int? float].include?(t) ? 1 : 0]; i.ty = :bool; next end
-        if cname == :Comparable && !t.nil? && t != :dyn && !poly?(t) then i.op = :const; i.args = [%i[int int? float str].include?(t) || (t.is_a?(Symbol) && @classes[t] && @classes[t].mixins.include?(:Comparable)) ? 1 : 0]; i.ty = :bool; next end
+        if cname == :Numeric && !t.nil? && t != :dyn && !poly?(t) then i.op = :const; i.args = [%i[int int? float].include?(t) || (t.is_a?(Symbol) && @classes[t] && ancestor?(@classes[t], :Numeric)) ? 1 : 0]; i.ty = :bool; next end
+        if cname == :Comparable && !t.nil? && t != :dyn && !poly?(t) then i.op = :const; i.args = [%i[int int? float str].include?(t) || (t.is_a?(Symbol) && @classes[t] && ancestor?(@classes[t], :Comparable)) ? 1 : 0]; i.ty = :bool; next end
         if %i[Object BasicObject Kernel].include?(cname) && !t.nil? then i.op = :const; i.args = [1]; i.ty = :bool; next end # everything is one
         if cname == :Enumerable && t && (arr(t) || hsh(t)) then i.op = :const; i.args = [1]; i.ty = :bool; next end
         if t == :dyn
@@ -1093,7 +1251,10 @@ module Indus
 
     # prelude generics: top-level functions named __arr_* / __merge_*; one instance per
     # distinct container type they are called with
-    def self.generic?(f) = f.name.to_s.start_with?("__arr_", "__merge_", "__hash_", "__fd_lines_of", "__num_") && !f.cls && !@lower.user_family_defs&.include?(f.name) # a user's reopened-builtin body is one function, typed by join
+    # Container copiers retain their source element type, just like array/hash
+    # helpers. Joining different callers into a dyn input would make their own
+    # arguments require recursive copies instead of copying the elements once.
+    def self.generic?(f) = f.name.to_s.start_with?("__arr_", "__merge_", "__hash_", "__fd_lines_of", "__num_", "__box_elems_") && !f.cls && !@lower.user_family_defs&.include?(f.name) # a user's reopened-builtin body is one function, typed by join
     def self.clashes?(f, ts)
       # containers: one instance per exact element type (a narrower array passed where a wider one
       # was seen would need its elements re-represented, not just a wider parameter)
@@ -1239,6 +1400,17 @@ module Indus
       when :param then f.ptypes[f.params.index(v)] = nt
       when :call
         callee = v.args[0]
+        return false unless @settled && !provisional?(f, v)
+        return false if partial?(t)
+        if nt == [:arr, :dyn] && arr(t) && !heap_container?(t[1]) && !classes_of(t[1]) && fresh_array_result?(callee)
+          # This allocation belongs to this caller. Changing the shared
+          # helper's return representation would contaminate every other call.
+          copy = Inst.new(:call, [fn(:__box_elems_arr), v]); copy.ty = nt; copy.block = v.block
+          assume_type(f, copy, v)
+          v.block.insts.insert(v.block.insts.index(v) + 1, copy)
+          f.replace_uses(v, copy); copy.args = [copy.args[0], v]
+          return true
+        end
         if generic?(callee) && (rp = returned_param_index(callee)) && v.args[rp + 1] # a generic that returns one of its arguments (to_a, itself, tap): widen that argument instead -- retyping the instance's return would fight its instancing
           return widen_elements_to_dyn(f, v.args[rp + 1], dest)
         end
@@ -1253,6 +1425,54 @@ module Indus
       end
       true
     end
+
+    # A conservative allocation/escape proof, not a helper-name whitelist.
+    # No container arguments, observable storage, pointer escape or callbacks;
+    # every returned array must descend from a local allocation or another
+    # equally closed producer. Cyclic phis need a real allocation seed.
+    def self.fresh_array_result?(f, functions = {})
+      return false if functions[f] || !prelude?(f) || f.cls || f.ptypes.any? { !_1 || heap_container?(_1) || classes_of(_1) }
+      forbidden = %i[gget gset fld_get fld_set native_call sys seam lambda adrlbl handle rawst rawst8 pcall dsend sendsw]
+      return false if f.all.any? { |i| forbidden.include?(i.op) ||
+        %i[call mcall].include?(i.op) && i.args.any? { |v| v.is_a?(Inst) && heap_container?(of(f, v)) } }
+      functions = functions.merge(f => true)
+      returns = f.all.select { _1.op == :ret }
+      return false if returns.empty?
+      pending = returns.map { _1.args[0] }
+      visited = {}
+      users = Hash.new { |h, v| h[v] = [] }
+      grounded = {}
+      seeds = []
+      until pending.empty?
+        v = pending.pop
+        return false unless v.is_a?(Inst)
+        next if visited[v]
+        visited[v] = true
+        inputs = case v.op
+                 when :anew
+                   grounded[v] = true; seeds << v; []
+                 when :aset, :nop then [v.args[0]]
+                 when :phi then v.args.map(&:last)
+                 when :call
+                   return false unless fresh_array_result?(v.args[0], functions)
+                   grounded[v] = true; seeds << v; []
+                 else return false
+                 end
+        inputs.each { |input| users[input] << v; pending << input }
+      end
+      # Propagate only genuine allocation evidence, never a cycle's existence.
+      cursor = 0
+      while cursor < seeds.size
+        v = seeds[cursor]; cursor += 1
+        users[v].each do |user|
+          next if grounded[user]
+          grounded[user] = true; seeds << user
+        end
+      end
+      visited.keys.all? { grounded[_1] }
+    end
+
+    def self.heap_container?(type) = arr(type) || hsh(type) || cell?(type)
 
     # the index of the parameter a function returns unchanged (every ret is that param), else nil
     def self.returned_param_index(g)
@@ -1760,7 +1980,10 @@ module Indus
       if name == :integer? && args.empty? && %i[int int? float].include?(t) then i.op = :const; i.args = [t == :float ? 0 : 1]; i.ty = :bool; return end
       if name == :coerce && args.size == 1 && t == :float && (at = of(f, args[0])) && %i[int float].include?(at) then i.op = :call; i.args = [fn(:__float_coerce), recv, args[0]]; i.ty = [:arr, :float]; return end
       if name == :class && args.empty? && big?(t) then i.op = :sconst; i.args = ["Integer"]; i.ty = :str; return end
-      if name == :class && args.empty? && t == :int? && @settled then i.op = :call; i.args = [fn(:__opt_class_name), recv]; i.ty = :str; return end # Integer or NilClass by the sentinel
+      if name == :class && args.empty? && t == :int? && @settled && !provisional?(f, recv)
+        assume_type(f, i, recv)
+        i.op = :call; i.args = [fn(:__opt_class_name), recv]; i.ty = :str; return
+      end # Integer or NilClass by the sentinel
       if name == :class && args.empty? && (cn = { int: "Integer", float: "Float", str: "String", sym: "Symbol", bool: "TrueClass", nil: "NilClass" }[t] || (arr(t) && "Array") || (hsh(t) && "Hash"))
         return if t == :bool || t == :nil && recv.op != :const # true/false share a type; a joined nil may still widen
         return if !@settled && %i[aget hget hval_at idx phi apop].include?(recv.op) # an element may still widen to dyn
@@ -1816,7 +2039,8 @@ module Indus
         i.op = :call; i.args = [fn(:__class_name), cid]; i.ty = :str; return
       end
       if poly?(t) # one arm per class: [klass, kind, payload]; a class without the method traps if reached
-        return if !@settled && %i[fld_get gget].include?(recv.op) && %i[any? all? none? one?].include?(name) # container predicates: a provisional class set may still widen to dyn
+        # A provisional class set can still acquire a scalar and become :dyn.
+        return unless @settled && !provisional?(f, recv)
         if %i[to_s inspect].include?(name) && args.empty? && t[1].none? { @classes[_1].find_method(name) } # Object's default: #<Klass>, by class id
           return unless @settled || recv.op != :fld_get # the field may still widen to dyn
           # the slot may hold nil (the 0 word): "nil"/"" then, else #<Klass> by class id
@@ -1903,18 +2127,52 @@ module Indus
         return
       end
       t = :int if t == :int? # a nullable int used as a receiver: nil would have raised
-      if name == :frozen? && args.empty? && t # no frozen bit: scalars are frozen, everything else reports false (freeze is accepted and does nothing)
+      if name == :frozen? && args.empty? && t && !(classes_of(t) && classes_of(t).any? { @classes[_1].find_method(name) }) # respect actual class methods before the builtin answer
+        if @lower&.native_registry&.source_values? && (t == :str || arr(t))
+          return unless @settled && !provisional?(f, recv)
+          assume_type(f, i, recv)
+          handle = Inst.new(:handle, [recv]); handle.ty = :int; handle.block = i.block
+          i.block.insts.insert(i.block.insts.index(i), handle)
+          i.op = :call; i.args = [fn(:__source_value_frozen), handle]; i.ty = nil
+          return
+        end
+        if @lower&.native_registry&.source_values? && !%i[int int? float sym bool nil].include?(t)
+          raise "frozen? through unsupported source-value representation: #{t.inspect}"
+        end
         i.op = :const; i.args = [%i[int int? float sym nil bool].include?(t) ? 1 : 0]; i.ty = :bool; return
       end
       if %i[freeze dup clone itself].include?(name) && args.empty? && t && !(classes_of(t) && classes_of(t).any? { @classes[_1].find_method(name) })
         # freeze: accepted, no effect (no frozen bit); dup/clone of a scalar or object: the same value (copying an object is not supported); itself
-        raise "dup/clone of an object: not supported (every object is shared)" if %i[dup clone].include?(name) && classes_of(t)
+        if %i[dup clone].include?(name) && (members = classes_of(t)) && members.all? { @classes[_1].immutable }
+          return unless @settled && !provisional?(f, recv)
+          assume_type(f, i, recv)
+          i.op = :nop; i.args = [recv]; i.ty = t; i.identity_nop = true
+          return
+        end
+        if %i[dup clone].include?(name) && classes_of(t)
+          return unless @settled && !provisional?(f, recv)
+          assume_type(f, i, recv)
+          message = "dup/clone of an object: not supported (every object is shared)"
+          string = Inst.new(:sconst, [message])
+          string.ty = :str; string.block = i.block
+          i.block.insts.insert(i.block.insts.index(i), string)
+          i.op = :call; i.args = [fn(:__raise_type_error), string]
+          i.load_refusal = message
+          return
+        end
         if %i[dup clone].include?(name) && t == :dyn then i.op = :call; i.args = [fn(:__dyn_dup), recv]; i.ty = :dyn; return end
+        if @lower&.native_registry&.source_values? && %i[dup clone].include?(name) && (arr(t) || t == :str || t == :strbuf) && f.name != :__source_usascii_string
+          raise "copying source-initializer String/Array values unsupported"
+        end
         if %i[dup clone].include?(name) && (arr(t) || hsh(t) || t == :str) # the prelude copies
           fm = t == :str ? "str" : arr(t) ? "arr" : "hash"
           i.op = :call; i.args = [prelude_method(fm, :dup, 0) || fn(:"__#{fm}_dup"), recv]; i.routed = name; return
         end
-        i.op = :nop; i.args = [recv]; i.ty = t; return
+        if %i[dup clone].include?(name)
+          return unless @settled && !provisional?(f, recv)
+          assume_type(f, i, recv)
+        end
+        i.op = :nop; i.args = [recv]; i.identity_nop = true; i.ty = t; return
       end
       # builtin methods that are ops when the receiver's kind was known at lowering; here by type
       if args.empty?
@@ -2014,7 +2272,7 @@ module Indus
       if t == :int && args.size == 1 && name == :divmod && of(f, args[0]) == :float then i.op = :call; i.args = [fn(:__float_divmod), recv, args[0]]; return end
       fam = hsh(t) ? "hash" : (t == :int || t == :float || t == :int?) ? "num" : t == :str ? "str" : big?(t) ? "big" : arr(t) ? "arr" : t == :sym ? "sym" : t == :nil ? "nil" : t == :bool ? "bool" : nil
       if fam && %w[sym nil bool big].include?(fam) && !prelude_method(fam, name, args.size) && prelude_method("obj", name, args.size) then fam = "obj" end # a `class Object` def reached through a Symbol/nil/bool/Bignum
-      if fam == "arr" && %i[flatten join].include?(name) && arr(t[1]) && t[1][1] != :dyn && (name == :flatten || args.size <= 1) && @settled && !(recv.is_a?(Inst) && mixed_literal?(recv)) # a typed nested array: flatten the typed levels first (the prelude's flatten/join see tagged elements)
+      if fam == "arr" && %i[flatten join].include?(name) && arr(t[1]) && t[1][1] != :dyn && (name == :flatten ? args.empty? : args.size <= 1) && @settled && !(recv.is_a?(Inst) && mixed_literal?(recv)) # a typed nested array: flatten the typed levels first (the prelude's flatten/join see tagged elements)
         inner = recv; it = t
         while arr(it) && arr(it[1]) && it[1][1] != :dyn
           c = Inst.new(:call, [fn(:__arr_flat1_typed), inner]); c.ty = nil; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
@@ -2038,7 +2296,11 @@ module Indus
         i.op = name == :succ ? :add : :sub; i.args = [recv, c]; return
       end
       # prelude methods take no optional parameters: an arity-suffixed name (__str_rjust1) serves the shorter call
-      if arr(t) && name == :to_a && args.empty? then i.op = :nop; i.args = [recv]; i.ty = t; return end
+      if arr(t) && name == :to_a && args.empty?
+        return unless @settled && !provisional?(f, recv)
+        assume_type(f, i, recv)
+        i.op = :nop; i.args = [recv]; i.identity_nop = true; i.ty = t; return
+      end
       return unless t.is_a?(Symbol) && (klass = @classes[t])
       # a class without the method but one NilClass has (to_a, to_s, inspect, nil?, to_i ...): the slot can be nil (a
       # method returning the object or nil) -- nil's answer when the word is 0, else the class's method (or NoMethodError)
@@ -2100,6 +2362,7 @@ module Indus
     # the arity-suffixed helper first; the plain name only if it takes receiver + argc parameters
     # (falling back regardless of arity silently dropped arguments: [1, 2, 2].count(2) was 3)
     def self.prelude_method(fam, name, argc)
+      return fn(:__source_str_encoding) if fam == "str" && name == :encoding && argc == 0 && @lower&.native_registry&.source_values?
       base = name.to_s.sub("?", "_p").sub("!", "_bang")
       f = fnq(:"__#{fam}_#{base}#{argc}")
       return f if f
@@ -2178,6 +2441,17 @@ module Indus
       end
     end
 
+    # ssub is one local binding of idx, not a permanent choice across discovery.
+    # The synthetic length for s[k] is removed; s[k, length] keeps its operands.
+    def self.reopen_string_index(f, i)
+      return false unless i.op == :ssub && i.assumed&.last == :str
+      type = of(f, i.args[0])
+      return false unless type && type != :str
+      i.args = i.args.first(2) if i.single
+      i.op = :idx; i.ty = nil; i.assumed = nil; i.single = nil
+      true
+    end
+
     # [] / []= once the receiver's type is known
     def self.index(f, i)
       r = i.args[0]
@@ -2198,12 +2472,14 @@ module Indus
       if arr(t) && i.op == :idx && i.args.size == 3 then i.op = :call; i.args = [fn(:__arr_slice), *i.args]; i.ty = nil # a[start, len]
       elsif arr(t) then i.op = i.op == :idx ? :aget : :aset; i.assumed = [r, :arr]
       elsif hsh(t) then i.op = i.op == :idx ? :hget : :hset; i.assumed = [r, :hash]
-      elsif t == :str && !@settled && r.is_a?(Inst) && %i[aget hget apop idx phi cell_get].include?(r.op) then nil # an element read as a string may still turn out tagged: wait
+      elsif t == :str && !@lower&.prelude_function?(f) && provisional?(f, r) then nil # parameters, fields and call results may still turn tagged: wait
       elsif t == :str && i.op == :idx_set then i.op = :call; i.args = [fn(:__str_set_at), *i.args]; i.ty = :str # s[i] = "c"
       elsif t == :str && i.op == :idx then i.assumed = [r, :str]; i.op = :ssub; i.single = (i.args.size == 2); i.args << (c = Inst.new(:const, [1]); c.ty = :int; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c); c) if i.args.size == 2
       elsif classes_of(t) # an object: its own [] / []= method
         i.args = [i.op == :idx ? :[] : :[]=, *i.args]; i.op = :mcall; i.ty = nil; bind(f, i)
       elsif t == :nil && @settled # indexing nil: dead code behind a nil? guard, or a NoMethodError at run time: trap, and the value is a constant
+        i.nil_index = [i.op, i.args.dup]
+        assume_type(f, i, r)
         no_method_error(i, "undefined method '[]' for nil")
       elsif t == :nil then nil
       elsif t == :int && i.args.size == 2 && !@settled.nil? && of(f, i.args[1]) == :int # n[k]: bit k
@@ -2290,7 +2566,7 @@ module Indus
       when :mkbuf, :bufappend then :strbuf
       when :bufderef then :str
       when :apop then (t = of(f, a[0])) && arr(t) ? t[1] : nil
-      when :nop then i.ty || of(f, a[0]) # the same value under another name
+      when :nop then i.identity_nop ? of(f, a[0]) : (partial?(i.ty) ? of(f, a[0]) || i.ty : i.ty || of(f, a[0])) # identity nops follow source widening; narrowing/reinterpretation nops keep their hint
       when :is_sym, :is_dyn, :is_arr then :bool
       when :hcap, :gcepoch, :hsave, :sys then :int
       when :cell_new then (t = of(f, a[0])) && [:cell, t]
@@ -2320,6 +2596,7 @@ module Indus
       when :sascii then :bool
       when :sclen then :int
       when :native_call then :int
+      when :source_guard then :nil
       when :context_switch_value then :dyn
       when :shl, :shr, :to_i, :alen, :ipow, :rawld, :rawld32, :gbase, :adrlbl, :rawst, :rawmmap, :rawmunmap, :context_switch, :context_capture, :trap, :fbits, :lsr, :clz, :umulh, :wmul, :wadd, :wsub, :handle then :int
       when :cmp, :ucmp, :isa, :isa_dyn then :bool
@@ -2350,7 +2627,14 @@ module Indus
         # at a loop header it becomes a Float (x = 0; loop { x += 0.5 }): the arithmetic is the same and
         # the loop stays untagged
         header = i.block.name.to_s.start_with?("head", "retry")
-        a.map { of(f, _2) }.reduce(nil) { header ? join(_1, _2) : join_elem(_1, _2) }
+        a.map { of(f, _2) }.reduce(nil) do |left, right|
+          # Big helpers merge a freshly allocated limb Array with a Big result.
+          # This is private storage, not a Ruby Integer beside a Ruby Array.
+          limbs = @lower&.big_limb_function?(f) &&
+            ((big?(left) && arr(right) && [nil, :int, :int?].include?(right[1])) ||
+             (big?(right) && arr(left) && [nil, :int, :int?].include?(left[1])))
+          header || limbs ? join(left, right) : join_elem(left, right)
+        end
       when :call
         # a generic prelude function may still be swapped for an instance once the argument
         # types are known: commit to no result type before then
@@ -2432,7 +2716,11 @@ module Indus
         if hsh(t) then yield i.args[1], t[1], ->(w) { i.args[1] = w }; yield i.args[2], t[2], ->(w) { i.args[2] = w } end
       when :hget, :hkey # a lookup key takes the hash's key representation too
         t = of(f, i.args[0]); yield i.args[1], t[1], ->(w) { i.args[1] = w } if hsh(t)
-      when :fld_set then yield i.args[2], ivar_type(of(f, i.args[0]), i.args[1]), ->(w) { i.args[2] = w }
+      when :fld_set
+        # An untyped receiver has no slot representation yet (as in each_flow).
+        # Do not invent one for an unused body or a non-returning call's result.
+        t = of(f, i.args[0])
+        yield i.args[2], ivar_type(t, i.args[1]), ->(w) { i.args[2] = w } if t
       when :fld_set_i then yield i.args[2], :dyn, ->(w) { i.args[2] = w } # a reflective class: every field is dyn
       when :cell_set then (t = of(f, i.args[0])) && cell?(t) && (yield i.args[1], t[1], ->(w) { i.args[1] = w })
       when :gset then yield i.args[1], @consts[i.args[0]], ->(w) { i.args[1] = w }

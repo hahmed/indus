@@ -1,0 +1,148 @@
+{
+  "role": "SELECTIVE_DATE_SOURCE_VENDOR_TEST_HANDOFF_NOT_GENERATED_EVIDENCE",
+  "source_root": "repository",
+  "files": {
+    "experiments/semantic-import/date-init/REPRODUCE.md": {
+      "sha256": "967a880c5a3025c1b7b1bba064cbcfa33aee447691e5693210a1ea7f3312971c",
+      "bytes": 5360
+    },
+    "experiments/semantic-import/date-init/reproduce": {
+      "sha256": "c5724d497b3e0a3a5bf82dc27154e76455c9652b69c4b8a047c8e2e7e8932736",
+      "bytes": 1807
+    },
+    "experiments/semantic-import/date-init/verify_public_files.rb": {
+      "sha256": "3a99a8e0f63ac88e1a4e17fcf2a191d2a5ccb9c46e5bc38f4bd020ba5c7ce551",
+      "bytes": 1096
+    },
+    "experiments/semantic-import/date-init/import.rb": {
+      "sha256": "9684c1289c3e3fc3647bdc42ace766294c7619506c524f0d9b7f541e7af95773",
+      "bytes": 8384
+    },
+    "experiments/semantic-import/date-init/source_details.rb": {
+      "sha256": "74e85d8b81f51612d53c37021a01195142308baa7ea63fc6a4ceb1772f5fb4c6",
+      "bytes": 12424
+    },
+    "experiments/semantic-import/date-init/method_effects.rb": {
+      "sha256": "30a71636c4631335f278ce0195d0686f34b3a83a4284ac120c582fec449b9c02",
+      "bytes": 2871
+    },
+    "experiments/semantic-import/date-init/profile.rb": {
+      "sha256": "e2e3ec4915c73cd47ce8d54b74137c445f342f452f42a3ccfd9b884e1774cdb6",
+      "bytes": 3155
+    },
+    "experiments/semantic-import/date-init/prepare_prefix.rb": {
+      "sha256": "fa77592fb7f9d163d102907fc37d220177518cacb9e648a5fde43fe66106b070",
+      "bytes": 5810
+    },
+    "experiments/semantic-import/date-init/prepare_methods.rb": {
+      "sha256": "47b95fae9d62451ae3f19f19d0780930d48eae838465bb6f4f54a9caf5aff9bd",
+      "bytes": 12688
+    },
+    "experiments/semantic-import/date-init/method_imports.json": {
+      "sha256": "906f38229241214881d3d71f727268dd5d092bb5e83342318374638692498f41",
+      "bytes": 2499
+    },
+    "experiments/semantic-import/date-init/tables.rb": {
+      "sha256": "7e0d371ada424936ccaaa6d7f1c4ca9fbeb54caa48d211ec6eff1177c09762c6",
+      "bytes": 3349
+    },
+    "experiments/semantic-import/date-init/tables_check.rb": {
+      "sha256": "442139e55ba06ab1720fe6a86ec377382d7e29d2d042a43ba732403114fd90ca",
+      "bytes": 3467
+    },
+    "experiments/semantic-import/date-init/execution.rb": {
+      "sha256": "9d8d1d6baf93627a31e611a5a54a259cbf3e8a6a3f8fa230f9e2764221494ea8",
+      "bytes": 366
+    },
+    "experiments/semantic-import/date-init/run.rb": {
+      "sha256": "38f4c769b0f1af4d14c902c246f0bd6ae9fa06efe9048250badabbb645c6d6d7",
+      "bytes": 23141
+    },
+    "experiments/semantic-import/date-init/bindings.rb": {
+      "sha256": "cad0d0300d7330143cca2e366379562d5145cf2787916e6e409a1a29c2aad7cf",
+      "bytes": 7294
+    },
+    "experiments/semantic-import/date-init/component.rb": {
+      "sha256": "ecc922ea67066264ac8ea837512ae4a98b9623fbc6e023098ed3336b76a9bd5c",
+      "bytes": 4490
+    },
+    "experiments/semantic-import/date-init/component_run.rb": {
+      "sha256": "e32921fd0261138ebe7d9d8b99c0ba41961beb8e533f6de7f84cae0bb3446a5e",
+      "bytes": 2197
+    },
+    "experiments/semantic-import/date-init/rails_run.rb": {
+      "sha256": "76e0cfe111f50c4e43898e10dc2127718771905606dbabd5a22f606106a6130e",
+      "bytes": 5592
+    },
+    "experiments/semantic-import/date-init/source_check.rb": {
+      "sha256": "a35f7b664af59c68058f00fedbcf2e95f056efc0d4d493fbe7f2dc15b0230a0a",
+      "bytes": 1941
+    },
+    "experiments/semantic-import/date-init/source-effects.json": {
+      "sha256": "6a4f7559198c60f086f8c015e5978fde4c71ca2b97dd3bf25248a7628bc6c3b4",
+      "bytes": 42839
+    },
+    "experiments/semantic-import/date-init/effects.json": {
+      "sha256": "16a27adc153454ab743e48a86c9a0fa7dc0eb35742e3a0a05b4739ec95bfc09b",
+      "bytes": 7002
+    },
+    "experiments/semantic-import/date-init/probes/rails_etc_frontier.rb": {
+      "sha256": "5a5f41a1982c3148a3c10e16656b0a9051686e579165a8b8aeae86cea6596f08",
+      "bytes": 377
+    },
+    "experiments/semantic-import/date-init/vendor/date_core.c": {
+      "sha256": "c924c97b67cbe87cb1d1f48197547bfd5d0ecc2007bab5788505908a6b744aa5",
+      "bytes": 225898
+    },
+    "experiments/semantic-import/date-init/vendor/date_tmx.h": {
+      "sha256": "b996d1ff7e217b92574bf1bf0e9ab46eb0d97daba17da999a0355f6787623b29",
+      "bytes": 1367
+    },
+    "experiments/semantic-import/date-init/vendor/date.rb": {
+      "sha256": "6026af9d09631b0c09df89d9607736e3fe23d6091d4fcb91934485c9417a2555",
+      "bytes": 1193
+    },
+    "experiments/semantic-import/date-init/vendor/COPYING": {
+      "sha256": "967586d538a28955ec2541910cf63c5ac345fcdea94bfb1f1705a1f6eb36bcbb",
+      "bytes": 2427
+    },
+    "experiments/semantic-import/date-init/vendor/BSDL": {
+      "sha256": "36a9a6e7347214bbba599a412617204e65bff065dcbe5c46f5cb454c80de9eb0",
+      "bytes": 1291
+    }
+  },
+  "input_pins": {
+    "ruby": "4.0.9",
+    "prism": "1.8.2",
+    "json": "3.2.0",
+    "date": "3.5.1",
+    "rails_frontier": "8.1.4",
+    "concurrent_ruby_frontier": "1.3.8",
+    "date_source_sha256": "c924c97b67cbe87cb1d1f48197547bfd5d0ecc2007bab5788505908a6b744aa5",
+    "source_effect_model_sha256": "6a4f7559198c60f086f8c015e5978fde4c71ca2b97dd3bf25248a7628bc6c3b4",
+    "wrapper_sha256": "6026af9d09631b0c09df89d9607736e3fe23d6091d4fcb91934485c9417a2555"
+  },
+  "required_other_owner_sources": [
+    "lib/indus.rb",
+    "lib/indus/",
+    "experiments/openssl-boundary/bootstrap/",
+    "experiments/semantic-import/hmac/"
+  ],
+  "exclusions": [
+    "historical owner notes/status",
+    "all generated artifacts/build directories",
+    "oracle binaries",
+    "local environment/profile paths"
+  ],
+  "acceptance": {
+    "date_source_effects": 183,
+    "date_native_methods": 147,
+    "date_native_allocator_words": 2,
+    "date_native_callback_bodies_invoked": 0,
+    "original_date_require_both_heaps": true,
+    "rails_loaded": false,
+    "rails_frontier": "require etc refused during expansion; no IR/VM execution",
+    "runtime_require_rollback_retry_earned": false
+  },
+  "landing": "Coordinator alone integrates/commits/pushes after mandatory correctness/fuzz/timing gates; run requested all-benchmark campaign separately."
+}

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Isolated source-only reproduction. On a shared machine, supply an owned lease.
+set -euo pipefail
+CORE=${1:?compiler checkout required}
+WORK=${2:?fresh reproduction directory required}
+RUBY=${RUBY:-ruby}
+HERE=$(cd "$(dirname "$0")" && pwd)
+test ! -e "$WORK"
+mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd)
+if [[ -z ${INDUS_HEAVY_LOCK:-} ]]; then
+  export INDUS_HEAVY_LOCK="$WORK/lease" INDUS_HEAVY_OWNER_PID=$$
+  mkdir "$INDUS_HEAVY_LOCK"
+  printf 'pid=%s task=isolated-date-reproduction\n' "$$" > "$INDUS_HEAVY_LOCK/owner"
+  trap 'pkill -9 -P $$ 2>/dev/null || true; rm -f "$INDUS_HEAVY_LOCK/owner"; rmdir "$INDUS_HEAVY_LOCK"' EXIT
+else
+  trap 'pkill -9 -P $$ 2>/dev/null || true' EXIT
+fi
+export TEST_JOBS=1
+unset RUBYOPT RUBYLIB
+"$RUBY" -e 'abort "Ruby4.0.9 required" unless RUBY_VERSION == "4.0.9"; gem "prism", "=1.8.2"; gem "json", "=3.2.0"; gem "date", "=3.5.1"'
+headers=$("$RUBY" -rrbconfig -e 'print RbConfig::CONFIG.fetch("rubyhdrdir")')
+run() { timeout -k 2 45 "$@"; }
+run "$RUBY" "$HERE/profile.rb" "$WORK/profile" "$headers"
+run "$RUBY" "$HERE/tables_check.rb" "$WORK/profile/profile.json"
+run "$RUBY" "$HERE/prepare_prefix.rb" "$WORK/profile/profile.json" "$WORK/scalar"
+run "$RUBY" "$HERE/prepare_methods.rb" "$WORK/profile/profile.json" "$WORK/native"
+unset INDUS_HEAP_MB
+run "$RUBY" "$HERE/run.rb" "$CORE" "$WORK/scalar" "$WORK/plain" 183 "$WORK/native" require-date
+printf '0\n' > "$WORK/plain/exit-status"
+INDUS_HEAP_MB=2 run "$RUBY" "$HERE/run.rb" "$CORE" "$WORK/scalar" "$WORK/2mb" 183 "$WORK/native" require-date
+printf '0\n' > "$WORK/2mb/exit-status"
+printf 'Original Date require completed on both heaps. Generated files remain outside source.\n'
+printf 'For the composed Rails frontier, provide the independently prepared OpenSSL inputs described in REPRODUCE.md.\n'

@@ -22,15 +22,15 @@
 module Indus
   module Regex
     OPS = { char: 0, any: 1, cls: 2, split: 3, jmp: 4, save: 5, match: 6, bol: 7, eol: 8, bos: 9, eos: 10,
-            wordb: 11, nwordb: 12, eosnl: 13, backref: 14, mark: 15, jmp_progress: 16 }.freeze
+            wordb: 11, nwordb: 12, eosnl: 13, backref: 14, mark: 15, jmp_progress: 16, not_class: 17, not_eol: 18 }.freeze
 
     class Node
-      attr_accessor :kind, :a, :b, :min, :max, :greedy, :neg, :ranges, :index
+      attr_accessor :kind, :a, :b, :min, :max, :greedy, :neg, :ranges, :index, :icase
       def initialize(kind, **kw) = (@kind = kind; kw.each { |k, v| instance_variable_set(:"@#{k}", v) })
     end
 
     def self.compile(source, flags = "")
-      p = Parser.new(source, flags.include?("i"))
+      p = Parser.new(source, flags.include?("i"), flags.include?("x"))
       ast = p.parse
       c = Compiler.new(p.ngroups, flags.include?("i"))
       c.emit_node(ast)
@@ -40,8 +40,8 @@ module Indus
 
     class Parser
       attr_reader :ngroups
-      def initialize(src, icase)
-        @s = src.bytes; @i = 0; @ngroups = 0; @icase = icase
+      def initialize(src, icase, extended = false)
+        @s = src.bytes; @i = 0; @ngroups = 0; @icase = icase; @extended = extended; @in_class = false
       end
 
       def parse
@@ -50,8 +50,22 @@ module Indus
         n
       end
 
-      def peek = @s[@i]
-      def take = (c = @s[@i]; @i += 1; c)
+      def peek
+        if @extended && !@in_class
+          loop do
+            if [9, 10, 11, 12, 13, 32].include?(@s[@i])
+              @i += 1
+            elsif @s[@i] == 35
+              @i += 1 while @i < @s.size && @s[@i] != 10
+            else
+              break
+            end
+          end
+        end
+        @s[@i]
+      end
+      def take = (c = peek; @i += 1; c)
+      def raw_take = (c = @s[@i]; @i += 1; c)
       def eat(ch) = (peek == ch.ord ? (take; true) : false)
 
       def alt
@@ -71,6 +85,7 @@ module Indus
 
       def quant
         atom = atom_node
+        atom.icase = @icase
         loop do
           min = max = nil
           if eat("*") then min, max = 0, -1
@@ -108,6 +123,35 @@ module Indus
       def group
         if eat("?")
           if eat(":") then capture = false
+          elsif eat("!")
+            inner = alt
+            raise "regexp: missing )" unless eat(")")
+            unless inner.kind == :seq && inner.a.size == 1 && %i[cls eol].include?(inner.a.first.kind)
+              raise "regexp: negative lookahead supports one character class or end-of-line anchor only"
+            end
+            return Node.new(:not_eol) if inner.a.first.kind == :eol
+            return Node.new(:not_class, a: inner.a.first)
+          elsif peek && "imx-".bytes.include?(peek)
+            old_case, old_extended = @icase, @extended
+            enabled = true
+            while peek && "imx-".bytes.include?(peek)
+              option = raw_take
+              if option == 45
+                enabled = false
+              elsif option == 105
+                @icase = enabled
+              elsif option == 120
+                @extended = enabled
+              elsif enabled
+                raise "regexp: scoped /m flag is not supported"
+              end
+            end
+            @scoped_case_change = true if @icase != old_case
+            raise "regexp: scoped options need :" unless eat(":")
+            inner = alt
+            raise "regexp: missing )" unless eat(")")
+            @icase, @extended = old_case, old_extended
+            return inner
           elsif eat("<") && @s[@i] != 61 && @s[@i] != 33 # (?<name>...) -- not lookbehind (?<= (?<!
             nm = +""; nm << @s[@i].chr && (@i += 1) while @i < @s.size && @s[@i] != 62
             raise "regexp: unterminated group name" unless eat(">")
@@ -125,7 +169,7 @@ module Indus
       end
 
       def escape
-        c = take or raise "regexp: trailing backslash"
+        c = raw_take or raise "regexp: trailing backslash"
         case c.chr
         when "d" then Node.new(:cls, ranges: [[48, 57]], neg: false)
         when "D" then Node.new(:cls, ranges: [[48, 57]], neg: true)
@@ -141,7 +185,9 @@ module Indus
         when "n" then Node.new(:char, a: 10)
         when "t" then Node.new(:char, a: 9)
         when "r" then Node.new(:char, a: 13)
-        when "1".."9" then Node.new(:backref, a: c - 48)
+        when "1".."9"
+          raise "regexp: backreferences after scoped case changes are unsupported" if @scoped_case_change
+          Node.new(:backref, a: c - 48)
         when "h", "H", "p", "P", "u", "x", "k", "g", "R", "X" then raise "regexp: \\#{c.chr} is not supported"
         else Node.new(:char, a: c) # an escaped metacharacter
         end
@@ -168,6 +214,8 @@ module Indus
       end
 
       def klass
+        previous_class = @in_class
+        @in_class = true
         neg = eat("^")
         ranges = []
         first = true
@@ -208,6 +256,8 @@ module Indus
           end
         end
         Node.new(:cls, ranges: ranges, neg: neg)
+      ensure
+        @in_class = previous_class
       end
     end
 
@@ -221,20 +271,22 @@ module Indus
         when :seq then n.a.each { emit_node(_1) }
         when :char
           c = n.a
-          if @icase && ((65..90).include?(c) || (97..122).include?(c))
+          if n.icase && ((65..90).include?(c) || (97..122).include?(c))
             lo = c | 32
             @code << OPS[:cls] << 2 << 0 << lo << lo << (lo - 32) << (lo - 32)
           else
             @code << OPS[:char] << c
           end
         when :any then @code << OPS[:any]
-        when :cls
-          rs = n.ranges
-          rs = rs.flat_map { |(lo, hi)| fold_range(lo, hi) } if @icase
-          @code << OPS[:cls] << rs.size << (n.neg ? 1 : 0)
+        when :cls, :not_class
+          klass = n.kind == :not_class ? n.a : n
+          rs = klass.ranges
+          rs = rs.flat_map { |(lo, hi)| fold_range(lo, hi) } if klass.icase
+          @code << OPS[n.kind] << rs.size << (klass.neg ? 1 : 0)
           rs.each { |(lo, hi)| @code << lo << hi }
         when :bol then @code << OPS[:bol]
         when :eol then @code << OPS[:eol]
+        when :not_eol then @code << OPS[:not_eol]
         when :bos then @code << OPS[:bos]
         when :eos then @code << OPS[:eos]
         when :eosnl then @code << OPS[:eosnl]

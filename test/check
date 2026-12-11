@@ -12,12 +12,15 @@ trap 'pkill -9 -P $$ 2>/dev/null' EXIT INT TERM   # compiled programs ignore SIG
 jobs=${TEST_JOBS:-4}
 out=$(mktemp -d)
 one() { # one program, both modes; writes P/F lines to its own file
-  f=$1; exp="${f%.rb}.expected"
-  if [ -f "$exp" ]; then want=$(cat "$exp"); else want=$(ruby --disable-gems "$f" 2>/dev/null); fi
+  f=$1; exp="${f%.rb}.expected"; want_status=0
+  if [ -f "$exp" ]; then want=$(cat "$exp"); else
+    want=$(ruby --disable-gems "$f" 2>/dev/null); want_status=$?
+  fi
   for mode in "" "INDUS_HEAP_MB=2"; do
     got=$(timeout -k 2 60 env $mode bin/indus "$f" 2>/dev/null)
-    if [ "$want" == "$got" ]; then echo P; else
-      echo F; echo "FAIL $f ${mode:+($mode)}"; diff <(echo "$want") <(echo "$got") | head -6; fi
+    status=$?
+    if [ "$status" -eq "$want_status" ] && [ "$want" == "$got" ]; then echo P; else
+      echo F; echo "FAIL $f ${mode:+($mode)}(exit $status, expected $want_status)"; diff <(echo "$want") <(echo "$got") | head -6; fi
   done
 }
 export -f one

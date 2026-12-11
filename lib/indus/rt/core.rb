@@ -133,6 +133,9 @@ def __quote(s)
   end
   out + "\""
 end
+# Retained until settled typing proves this cannot freeze a class-family owner.
+def __bootstrap_freeze_value(value) = value
+
 def __hex2(c) = "0123456789ABCDEF"[c >> 4] + "0123456789ABCDEF"[c & 15]
 # a well-formed UTF-8 sequence of n bytes at i (lead byte already read)
 def __utf8_valid_at(s, i, n)
@@ -864,7 +867,63 @@ end
 # Exceptions. raise "m" is RuntimeError.new("m"); rescue matches by class.
 # Object.new: an object with no state (a sentinel, a lock token). Singleton methods and
 # extend on one instance are not supported: every object of a class shares its methods.
+# Canonical heap-backed numeric values. Construction is a compiler-private
+# operation, never Class#new/allocate; fields are immutable after publication.
+class Numeric
+end
+class Rational < Numeric
+  def numerator = @num
+  def denominator = @den
+  def frozen? = true
+  def to_s = @num.to_s + "/" + @den.to_s
+  def inspect = "(" + to_s + ")"
+  def ==(other)
+    if other.is_a?(Rational)
+      @num == other.numerator && @den == other.denominator
+    elsif other.is_a?(Integer)
+      @den == 1 && @num == other
+    else
+      false
+    end
+  end
+  def eql?(other)
+    other.is_a?(Rational) && @num == other.numerator && @den == other.denominator
+  end
+  def hash = @num.hash ^ (@den.hash << 1)
+  def instance_variables; __compiler_unavailable("canonical value ivar reflection unsupported"); end
+  def instance_variable_get(name); __compiler_unavailable("canonical value ivar reflection unsupported"); end
+  def instance_variable_defined?(name); __compiler_unavailable("canonical value ivar reflection unsupported"); end
+  def instance_variable_set(name, value); __compiler_unavailable("immutable canonical value mutation unsupported"); end
+end
+
+def __rational_new2(num, den)
+  raise TypeError, "Rational Integer operands required" unless num.is_a?(Integer) && den.is_a?(Integer)
+  raise ZeroDivisionError, "divided by 0" if den == 0
+  # Closed small-Integer ABI: refuse before abs/sign can overflow. Larger
+  # operands need a separate Bignum-aware representation, not wrapped fields.
+  limit = 1 << 61
+  raise RangeError, "Rational operands outside supported Integer domain" if num <= -limit || num >= limit || den <= -limit || den >= limit
+  if den < 0
+    num = -num
+    den = -den
+  end
+  a = num < 0 ? -num : num
+  b = den
+  while b != 0
+    remainder = a % b
+    a = b
+    b = remainder
+  end
+  __rational_alloc(num / a, den / a)
+end
+
 class Object
+end
+
+# Canonical class identity for source extension reopenings. Native payload and
+# construction are unavailable until an allocator/lifetime contract is proved.
+class Time < Object
+  include Comparable
 end
 
 class Exception
@@ -878,6 +937,12 @@ class Exception
   def backtrace = []
 end
 class ScriptError < Exception
+end
+class LoadError < ScriptError
+  def initialize(message = nil)
+    @message = message.nil? ? self.class.to_s : message.to_s
+  end
+  def path = nil
 end
 class NotImplementedError < ScriptError
 end
@@ -970,6 +1035,15 @@ class NoMethodError < NameError
 end
 
 # nothing rescued it: Ruby prints the message to stderr and exits 1
+# A conditional unavailable native body must refuse uncatchably, rather than
+# fabricate a Ruby exception/result. Direct unavailable calls still refuse at
+# compilation; only a runtime singleton-tombstone fallback uses this helper.
+def __native_fatal_unavailable(message)
+  __fd_write(2, message + "\n")
+  __sys_exit(1)
+  0
+end
+
 def __uncaught(e)
   $stderr.puts e.message
   __sys_exit(1)

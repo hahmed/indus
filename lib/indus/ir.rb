@@ -2,9 +2,14 @@
 module Indus
   class Inst
     attr_accessor :load_refusal # runtime loading: refuse only if the instruction survives reachability
+    attr_accessor :native_allocated # construction passed the registered native allocation stage
+    attr_accessor :value_initialization # private canonical-value field initialization only
+    attr_accessor :permanent_root # settled expected value type on a permanent root store
     attr_accessor :class_origin # constant AST for a statically known class/module value; never inferred from a String
     attr_accessor :bound_to # the generic instance a call last took its result type from
     attr_accessor :assumed # [operand, type] an irreversible by-type rewrite relied on; checked after typing
+    attr_accessor :guard_narrowing # original unbox operands for a provisional incompatible-guard refusal
+    attr_accessor :nil_index # original indexing operation while its receiver is provisionally nil
     attr_accessor :hoisted # a const moved to a loop preheader: lives in a register across the loop
     attr_accessor :kind, :ngrown # aslot: type of the kept value; hrestore: how many grown handles precede the slots
     attr_accessor :routed # the method name a call was routed from by the receiver's builtin family
@@ -20,6 +25,10 @@ module Indus
     attr_accessor :key_copied # an hset whose String key was copied (Ruby's dup-freeze of string keys)
     attr_accessor :destructure # an idx that binds a block parameter from an element: a scalar element destructures to [el, nil, ...]
     attr_accessor :dyn_split # the builtin arm of a tag branch (Types.split_dyn_object): not split again
+    attr_accessor :method_registration # validated non-allocating source method binding store
+    attr_accessor :allocator_registration # validated non-allocating source callback binding store
+    attr_accessor :identity_cmp # Object's super == compares object identity, never a user == override
+    attr_accessor :identity_nop # a :nop that is a pure receiver identity (freeze/itself/scalar dup/Array#to_a), not a narrowing/reinterpretation hint
     attr_reader :id
     @@n = 0
     def initialize(op, args = [], cond = nil) = (@op, @args, @cond, @id = op, args, cond, @@n += 1)
@@ -58,6 +67,9 @@ module Indus
     attr_accessor :arity_info # a closure's parameter shape: { required:, optional: } (for Proc#arity)
     attr_accessor :method_of # a Method object: [owner class name or nil, method name, arity] -- a closure with introspection
     attr_reader :spare_base, :spare_ivars, :native_words
+    attr_accessor :native_origin, :native_allocator
+    attr_accessor :immutable, :internal_allocation, :internal_ivars # canonical value traits, not an object header
+    attr_accessor :allocation_refusal # canonical class exists, but no proved native payload allocator
 
     def add_native_words(names)
       names.each do |name|
@@ -66,7 +78,7 @@ module Indus
       end
     end
 
-    def ruby_ivars = @ivars - @spare_ivars - @native_words.values.map { @ivars[_1] }
+    def ruby_ivars = @ivars - @spare_ivars - @native_words.values.map { @ivars[_1] } - (@internal_ivars || [])
     SPARES = 4
     # a run-time class_eval may add ivars: reserve dyn-typed spare slots (zero = nil) that the resident compiler names later
     def reserve_spares
@@ -92,6 +104,12 @@ module Indus
       @name, @methods, @readers, @writers = name, {}, {}, {}
       @superclass = superclass
       @ivars = superclass ? superclass.ivars.dup : [] # parent's fields first, same offsets
+      @native_origin = superclass&.native_origin
+      @allocation_refusal = superclass&.allocation_refusal
+      @native_allocator = superclass&.native_allocator
+      @immutable = superclass&.immutable
+      @internal_allocation = superclass&.internal_allocation
+      @internal_ivars = superclass&.internal_ivars&.dup
       @native_words = superclass ? superclass.native_words.dup : {}
       @spare_ivars = superclass ? superclass.spare_ivars.dup : []
       @spare_base = superclass&.spare_base
@@ -127,6 +145,10 @@ module Indus
     def replace_uses(from, to)
       all.each do |i|
         i.op == :phi ? i.args.map! { |(bb, v)| [bb, v == from ? to : v] } : i.args.map! { |a| a == from ? to : a }
+        # Dormant executable operands must follow conversions too. Assumed
+        # source proofs deliberately retain their original operand identities.
+        i.nil_index[1].map! { |a| a == from ? to : a } if i.nil_index
+        i.guard_narrowing.map! { |a| a == from ? to : a } if i.guard_narrowing
       end
     end
 

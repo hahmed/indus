@@ -182,17 +182,23 @@ module Indus
         return nil
       end
       if blk
-        params = blk.parameters.is_a?(Prism::BlockParametersNode) && blk.parameters.parameters ? blk.parameters.parameters.requireds.map { _1.respond_to?(:name) ? _1.name : nil } : [] # |(a, b)| destructures: no name for that slot
+        ps = blk.parameters.parameters if blk.parameters.is_a?(Prism::BlockParametersNode)
+        params = ps ? ps.requireds.map { _1.respond_to?(:name) ? _1.name : nil } : [] # |(a, b)| destructures: no name for that slot
         benv = env # blocks share the enclosing locals
         case n.name
         when :tap, :then, :yield_self, :instance_exec then benv[params[0]] = recv if params[0] && recv # the receiver itself
         when :times, :upto, :downto then benv[params[0]] = :int if params[0]
         when :each, :map, :select, :each_with_index
-          if recv.is_a?(Array) && recv[0] == :array then benv[params[0]] = recv[1] if params[0]
+          if recv.is_a?(Array) && recv[0] == :array
+            element = recv[1]
+            destructure = n.name != :each_with_index && (params.size > 1 || ps&.rest)
+            nested = element.is_a?(Array) && element[0] == :array
+            benv[params[0]] = destructure && nested ? element[1] : element if params[0]
+            benv[params[1]] = destructure && nested ? element[1] : :nil if params[1]
           elsif recv == [:range] then benv[params[0]] = :int if params[0]
           elsif recv.is_a?(Symbol) && (y = yielder(recv, n.name)) then yield_kinds(y, params, benv)
           end
-          benv[params[1]] = :int if params[1]
+          benv[params[1]] = :int if n.name == :each_with_index && params[1]
         else
           y = yielder(recv.is_a?(Symbol) ? recv : klass, n.name) || yielder(nil, n.name)
           yield_kinds(y, params, benv) if y

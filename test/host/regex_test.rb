@@ -3,9 +3,11 @@ require_relative "../../lib/indus/regex"
 def __byte_at(s, i) = s.getbyte(i)
 def __trap = raise("trap")
 src = File.read(File.join(__dir__, "../../lib/indus/rt/regex.rb"))
-eval(src.sub(/^class Regexp.*?^end\n/m, "")) # the prelude's Regexp class would shadow CRuby's, which this test compares against
+eval(src.gsub(/^class (?:Regexp|MatchData).*?^end\n/m, "")) # keep CRuby's oracle classes, not the prelude replacements
 
 CASES = [
+  [".(?!$)", "abc"], [".(?!$)", "a"], [".(?!$)", "a\nbc"], ["(?!$)", ""],
+  [".{4}(?!$)", "abcdefgh"], ["a(?!$)|a$", "a\n"],
   ["abc", "xxabcxx"], ["a.c", "abc"], ["a.c", "a\nc"], ["^ab", "abx\nab"], ["ab$", "xab\nab"],
   ["\\Aab", "ab"], ["ab\\z", "xab"], ["a*b", "aaab"], ["a+b", "b"], ["a?b", "ab"], ["a{2,3}", "aaaa"],
   ["a{2}", "aaa"], ["a{2,}", "aaaaa"], ["(a|b)+", "abab c"], ["(?:ab)+", "ababx"], ["[a-c]+", "xxabcabcd"],
@@ -27,6 +29,10 @@ CASES.each do |(re, str)|
   w = want && (0..ng).map { want[_1] }
   if got != w then bad += 1; puts "MISMATCH /#{re}/ on #{str.inspect}: got #{got.inspect} want #{w.inspect}" end
 end
+prog, ng = Indus::Regex.compile(".(?!$)"); nc = (ng + 1) * 2
+actual = __re_gsub(prog, nc, "abcd", '\\&.')
+expected = "abcd".gsub(/.(?!$)/, '\\&.')
+(bad += 1; puts "MISMATCH whole-match replacement") unless actual == expected
 # i flag
 prog, ng = Indus::Regex.compile("hello", "i")
 caps = __re_caps(4); at = __re_search(prog, "say HeLLo", 0, caps, 4)
