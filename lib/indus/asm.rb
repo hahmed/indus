@@ -29,12 +29,17 @@ module Indus
       label(ok)
     end
 
-    # the collector's tables, as data: type descriptors, frame maps, global roots
+    # the collector's tables, as data: type descriptors, frame maps, global roots, native sweeps
     def emit_gc_tables
       t = gc_table.words
       frames = gc_frames.flat_map { |(start, stop, slots)| [[:lbl, start], [:lbl, stop], slots.size, *slots.flatten] }
       globals = gc_globals.flatten
-      words = [t.size, *t, gc_frames.size, *frames, gc_globals.size, *globals]
+      sweeps = (@native_registry&.arena_sweeps || []).flat_map do |entry|
+        root_off = global(entry.fetch(:root).slot)
+        addr = entry.fetch(:sweep).address
+        [root_off, addr & 0xFFFFFFFF, (addr >> 32) & 0xFFFFFFFF]
+      end
+      words = [t.size, *t, gc_frames.size, *frames, gc_globals.size, *globals, sweeps.size / 3, *sweeps]
       emit 0 while pos % 2 != 0
       label(:__gc_tables)
       words.each do |w|

@@ -116,6 +116,13 @@ module Indus
           end
           if instruction.op == :call
             callee = instruction.args[0]
+            if (registry = @lower&.native_registry) && callee.cls&.native_origin && registry.inline_class?(callee.cls.native_origin)
+              owner = callee.cls.native_origin
+              method_name = callee.name.to_s.split("#", 2)[1]&.to_sym
+              if method_name && registry.inline_helpers(owner).key?(method_name) && !registry.inline_helper_caller_allowed?(owner, function, @lower.defs_by_func, @lower.funcs, classes)
+                raise Native::Error, "sealed inline native helper cannot be invoked from #{function.name}: #{method_name}"
+              end
+            end
             contract = Native::MANAGED_FACTORIES.values.find { _1[0] == callee.name }
             if contract && callee.name != :__rational_new2
               actual = instruction.args.drop(1).map { of(function, _1) }
@@ -138,6 +145,13 @@ module Indus
               raise "native word stores require an unboxed Integer"
             end
           end
+        end
+      end
+      classes.each_value do |klass|
+        klass.native_words.each do |word_name, ivar|
+          type = ivar_type(klass.name, ivar)
+          next if type.nil? || type == :int
+          raise "native word #{klass.name}.#{word_name} must settle to :int, got #{type.inspect}"
         end
       end
     end
@@ -201,6 +215,41 @@ module Indus
     def self.snapshot = Marshal.load(Marshal.dump([@ivars.to_h { |k, v| [k, v.dup] }, @consts.dup]))
     class << self; attr_accessor :standalone; end # no libc: Math goes to the Ruby libm (rt/libm.rb)
 
+    INT_OR_NULLABLE = { int: true, int?: true }.freeze
+    CELL_SKIP_OPS = %i[cell_get cell_set cell_new phi call pcall ret mcall fld_set aset hset gset].to_h { [_1, true] }.freeze
+    READ_CONTAINER_OPS = %i[hval_at hkey_at aget hget apop fld_get gget].to_h { [_1, true] }.freeze
+    ARITH_METHOD_NAMES = { add: :+, sub: :-, mul: :*, div: :/, mod: :% }.freeze
+    PRINT_OPS = { puts_v: true, p_v: true, print_v: true }.freeze
+    BIG_PRINT_OPS = { puts_v: true, p_v: true, print_v: true, to_s: true, inspect_v: true }.freeze
+    ORDER_CONDS = { lt: true, le: true, gt: true, ge: true }.freeze
+    EQ_CONDS = { eq: true, ne: true }.freeze
+    CMP_METHOD_NAMES = { lt: :<, le: :<=, gt: :>, ge: :>=, eq: :==, ne: :== }.freeze
+    ARR_SORT_BY_NAMES = { "__arr_sort_by" => true, "__arr_min_by" => true, "__arr_max_by" => true, "__arr_minmax_by" => true }.freeze
+    ARR_FLAT_NAMES = { "__arr_join" => true, "__arr_flatten" => true, "__arr_flatten1" => true }.freeze
+    BIG_REWRITE_OPS = %i[add sub mul div mod cmp and or xor shl shr pow].to_h { [_1, true] }.freeze
+    BIG_OPERAND_TYPES = { int: true, int?: true, dyn: true, float: true }.freeze
+    ARR_BIN_OPS = { add: :__arr_plus, sub: :__arr_minus, and: :__arr_and, or: :__arr_or, mul: :__arr_times }.freeze
+    ALEN_APOP_OPS = { alen: true, apop: true }.freeze
+    ADD_SCAT_OPS = { add: true, scat: true }.freeze
+    STR_APPEND_OPS = { sappend: true, scat: true, bufappend: true, lshift_or_append: true }.freeze
+    DYN_BIN_OPS = { add: true, sub: true, mul: true, div: true, cmp: true }.freeze
+    SHIFT_OPS = { shl: true, shr: true }.freeze
+    FRESH_STR_KEY_OPS = { sconst_ro: true, scat: true, sjoin: true, itos: true, sdup: true }.freeze
+    IDX_OPS = { idx: true, idx_set: true }.freeze
+    ARR_READ_WRITE_OPS = { aget: true, aset: true, alen: true, apop: true }.freeze
+    AGET_ALEN_OPS = { aget: true, alen: true }.freeze
+    HASH_OPS = %i[hget hset hkey hkeys hcap hkey_at hval_at].to_h { [_1, true] }.freeze
+    INT_ONLY_OPS = %i[and or xor shl shr mod].to_h { [_1, true] }.freeze
+    INT_SLOTS = { aget: [1].freeze, aset: [1].freeze, ssub: [1, 2].freeze, rawst8: [1, 2].freeze, rawld8: [1].freeze, seq_char: [1].freeze }.freeze
+    DYN_PRINT_OPS = { puts_v: true, p_v: true, print_v: true, inspect_v: true }.freeze
+    SCALAR_SOURCE_TYPES = { int: true, int?: true, float: true, sym: true, bool: true, nil: true }.freeze
+    DYN_STRINGIFY_NAMES = { __dyn_inspect: true, __dyn_to_s: true }.freeze
+    HASH_INSPECT_NAMES = { __hash_inspect: true, __hash_inspect_sym: true, __hash_inspect_dyn: true }.freeze
+    ROUTED_ORDER_NAMES = { sort: true, min: true, max: true }.freeze
+    NUM_FAMILY_TYPES = { int: true, int?: true, float: true }.freeze
+    CONTAINER_ELEM_READ_OPS = { aget: true, hget: true, hval_at: true }.freeze
+    CONTAINER_SET_OPS = { aset: true, hset: true }.freeze
+
     def self.run(funcs, classes, lower = nil)
       @classes = classes; @lower = lower || @lower
       @discovery_epoch = 0; @settled_epoch = nil; @settled = false
@@ -262,14 +311,14 @@ module Indus
             # int -> Bignum coercions are inserted here, inside the fixpoint: the call names a
             # prelude function that must be lowered and typed before the fixpoint ends
             if @settled # once the operators have settled: an int operand of an add may still become a __big_add result
-              each_slot(f, i) { |v, dest, set| (set.(coerce(f, i.block, i, v, dest)); changed = true) if big?(dest) && v.is_a?(Inst) && %i[int int?].include?(of(f, v)) }
+              each_slot(f, i) { |v, dest, set| (set.(coerce(f, i.block, i, v, dest)); changed = true) if big?(dest) && v.is_a?(Inst) && INT_OR_NULLABLE[of(f, v)] }
               if i.op == :phi && big?(i.ty)
-                i.args.map! { |(pred, v)| %i[int int?].include?(of(f, v)) ? (changed = true; [pred, coerce(f, pred, pred.term, v, BIG)]) : [pred, v] }
+                i.args.map! { |(pred, v)| INT_OR_NULLABLE[of(f, v)] ? (changed = true; [pred, coerce(f, pred, pred.term, v, BIG)]) : [pred, v] }
               end
             end
             # a container cell used where the container itself is wanted (a use created after the
             # parameter became a cell): load through the cell right here
-            unless %i[cell_get cell_set cell_new phi call pcall ret mcall fld_set aset hset gset].include?(i.op)
+            unless CELL_SKIP_OPS[i.op]
               i.args.each_with_index do |a, k|
                 next unless a.is_a?(Inst) && (ct = of(f, a)) && cell?(ct) && (arr(ct[1]) || hsh(ct[1]))
                 g = Inst.new(:cell_get, [a]); g.ty = ct[1]; g.block = i.block; i.block.insts.insert(i.block.insts.index(i), g)
@@ -307,7 +356,7 @@ module Indus
               # exposed container. Copying it both corrupts the tag and makes
               # the copier's dyn argument demand another copy every round.
               if dyn_shaped && (vt = of(f, v)).is_a?(Array) && !big?(vt) &&
-                 %i[hval_at hkey_at aget hget apop fld_get gget].include?(v.op) &&
+                 READ_CONTAINER_OPS[v.op] &&
                  (arr(vt) && vt[1] && vt[1] != :dyn || hsh(vt) && vt[1] && (vt[1] != :dyn || vt[2] != :dyn))
                 next unless @settled && !provisional?(f, v)
                 cp = Inst.new(:call, [fn(arr(vt) ? :__box_elems_arr : :__box_elems_hash), v])
@@ -320,7 +369,7 @@ module Indus
             end
             if i.op == :raise && (t = of(f, i.args[0])) && join(@exc_type, t) != @exc_type then @exc_type = join(@exc_type, t); changed = true end
             bind(f, i) if i.op == :mcall
-            if i.op == :call && (c = i.args[0]).cls && poly?(pt = of(f, i.args[1])) && !c.name.to_s.end_with?("#initialize")
+            if i.op == :call && !i.super_call && (c = i.args[0]).cls && poly?(pt = of(f, i.args[1])) && !c.name.to_s.end_with?("#initialize")
               # bound to one class while the receiver was that class; it has since widened to a set --
               # unless every class in the set resolves to this very function (then the call stands)
               mn = c.name.to_s.split("#").last.sub(/'+\z/, "").to_sym
@@ -375,8 +424,7 @@ module Indus
                 end
               end
             end
-            if %i[add sub mul div mod].include?(i.op) && (cs0 = classes_of(of(f, i.args[0]))) && cs0.any? { @classes[_1].find_method({ add: :+, sub: :-, mul: :*, div: :/, mod: :% }[i.op]) } && (@settled || i.args[0].op != :fld_get) # obj + v: the class's own operator (the lowering guessed arithmetic); a set with no such operator may still widen to dyn (a field every class stores self into): wait
-              nm = { add: :+, sub: :-, mul: :*, div: :/, mod: :% }.fetch(i.op)
+            if (nm = ARITH_METHOD_NAMES[i.op]) && (cs0 = classes_of(of(f, i.args[0]))) && cs0.any? { @classes[_1].find_method(nm) } && (@settled || i.args[0].op != :fld_get) # obj + v: the class's own operator (the lowering guessed arithmetic); a set with no such operator may still widen to dyn (a field every class stores self into): wait
               i.op = :mcall; i.args = [nm, *i.args]; i.ty = nil; bind(f, i); changed = true
             end
             if i.op == :lshift_or_append && classes_of(of(f, i.args[0])) # obj << v: the class's own <<
@@ -390,8 +438,8 @@ module Indus
               i.op = :aset; i.args = [i.args[0], len, i.args[1]]; changed = true
             end
             dsend(f, i) if i.op == :dsend
-            float_print(f, i) if %i[puts_v p_v print_v].include?(i.op) && of(f, i.args[0]) == :float && !provisional?(f, i.args[0]) # inferred values wait; explicit stable producers may commit early
-            if %i[puts_v p_v print_v to_s inspect_v].include?(i.op) && big?(of(f, i.args[0])) # Bignum prints through the prelude (p/inspect: the digits, unquoted)
+            float_print(f, i) if PRINT_OPS[i.op] && of(f, i.args[0]) == :float && !provisional?(f, i.args[0]) # inferred values wait; explicit stable producers may commit early
+            if BIG_PRINT_OPS[i.op] && big?(of(f, i.args[0])) # Bignum prints through the prelude (p/inspect: the digits, unquoted)
               c = Inst.new(:call, [fn(:__big_to_s), i.args[0]]); c.ty = :str; c.block = i.block
               i.block.insts.insert(i.block.insts.index(i), c)
               case i.op
@@ -417,15 +465,15 @@ module Indus
               # or user-defined); == / != too when the class defines ==, else identity
               has_eq = (classes_of(t0) || []).any? { @classes[_1].find_method(:==) }
               has_eq = false if i.args[1].op == :const && i.args[1].ty == :nil # x == nil / x.nil?: identity against nil, never the class's ==
-              if %i[lt le gt ge].include?(i.cond) || has_eq && %i[eq ne].include?(i.cond)
+              if ORDER_CONDS[i.cond] || has_eq && EQ_CONDS[i.cond]
                 neg = i.cond == :ne
-                if %i[eq ne].include?(i.cond) && i.args[0].op != :onew && !i.dyn_split # the object slot may hold nil: nil == x is identity, else the class's ==
+                if EQ_CONDS[i.cond] && i.args[0].op != :onew && !i.dyn_split # the object slot may hold nil: nil == x is identity, else the class's ==
                   a0, a1 = i.args
                   i.dyn_split = true
                   ph = split_on_nil(f, i, a0, nil) { |ob| c = Inst.new(:cmp, [a0, a1], :eq); c.ty = :bool; c.block = ob; c.dyn_split = true; ob.insts << c; c } # identity in the nil arm (not rewritten again)
                   ph.ty = :bool
                 end
-                i.op = :mcall; i.args = [{ lt: :<, le: :<=, gt: :>, ge: :>=, eq: :==, ne: :== }.fetch(i.cond), *i.args]; i.cond = nil; bind(f, i); changed = true
+                i.op = :mcall; i.args = [CMP_METHOD_NAMES.fetch(i.cond), *i.args]; i.cond = nil; bind(f, i); changed = true
                 if neg # a != b is !(a == b)
                   c = Inst.new(i.op, i.args.dup); c.ty = :bool; c.block = i.block; c.cond = i.cond; i.block.insts.insert(i.block.insts.index(i), c)
                   z = Inst.new(:const, [0]); z.ty = :int; z.block = i.block; i.block.insts.insert(i.block.insts.index(i), z)
@@ -433,12 +481,12 @@ module Indus
                 end
               end
             end
-            if i.op == :cmp && arr(of(f, i.args[0])) && arr(of(f, i.args[1])) && %i[lt le gt ge].include?(i.cond) # arrays order lexicographically
+            if i.op == :cmp && arr(of(f, i.args[0])) && arr(of(f, i.args[1])) && ORDER_CONDS[i.cond] # arrays order lexicographically
               c = Inst.new(:call, [fn(:__arr_cmp), *i.args]); c.ty = :int; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               z = Inst.new(:const, [0]); z.ty = :int; z.block = i.block; i.block.insts.insert(i.block.insts.index(i), z)
               i.args = [c, z]; changed = true
             end
-            if i.op == :call && i.args[0].is_a?(Func) && %w[__arr_sort_by __arr_min_by __arr_max_by __arr_minmax_by].include?(i.args[0].name.to_s.sub(/\$.*/, "")) && i.args.size == 3 && (kt = of(f, i.args[2])) && arr(kt) && kt[1] == :sym && !i.args[2].keyed_by_name
+            if i.op == :call && i.args[0].is_a?(Func) && ARR_SORT_BY_NAMES[i.args[0].name.to_s.sub(/\$.*/, "")] && i.args.size == 3 && (kt = of(f, i.args[2])) && arr(kt) && kt[1] == :sym && !i.args[2].keyed_by_name
               # keys that are Symbols order by name
               c = Inst.new(:call, [fn(:__arr_sym_names), i.args[2]]); c.ty = [:arr, :str]; c.keyed_by_name = true; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               i.args[2] = c; changed = true
@@ -454,32 +502,32 @@ module Indus
               st = Inst.new(:aset, [a1, z, i.args[4]]); st.block = i.block; i.block.insts.insert(i.block.insts.index(i), st)
               i.args[4] = st; i.splice_vals = false; changed = true
             end
-            if @settled && i.op == :call && i.args[0].is_a?(Func) && %w[__arr_join __arr_flatten __arr_flatten1].include?(i.args[0].name.to_s.sub(/\$.*/, "")) && (at = of(f, i.args[1])) && arr(at) && arr(at[1]) && at[1][1] != :dyn && !(i.args[1].is_a?(Inst) && mixed_literal?(i.args[1]))
+            if @settled && i.op == :call && i.args[0].is_a?(Func) && ARR_FLAT_NAMES[i.args[0].name.to_s.sub(/\$.*/, "")] && (at = of(f, i.args[1])) && arr(at) && arr(at[1]) && at[1][1] != :dyn && !(i.args[1].is_a?(Inst) && mixed_literal?(i.args[1]))
               # a typed nested array into flatten/join: flatten its typed levels first (the prelude's versions see tagged elements)
               c = Inst.new(:call, [fn(:__arr_flat1_typed), i.args[1]]); c.ty = nil; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               i.args[1] = c; changed = true
             end
-            if i.op == :cmp && hsh(of(f, i.args[0])) && hsh(of(f, i.args[1])) && %i[eq ne].include?(i.cond) && !i.args[0].equal?(i.args[1]) # Hash#==: same keys, equal values
+            if i.op == :cmp && hsh(of(f, i.args[0])) && hsh(of(f, i.args[1])) && EQ_CONDS[i.cond] && !i.args[0].equal?(i.args[1]) # Hash#==: same keys, equal values
               l, r = i.args
               c = Inst.new(:call, [fn(:__hash_eq), l, r]); c.ty = :bool; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               z = Inst.new(:const, [0]); z.ty = :int; z.block = i.block; i.block.insts.insert(i.block.insts.index(i), z)
               i.args = [c, z]; i.cond = i.cond == :eq ? :ne : :eq; changed = true
             end
-            if i.op == :cmp && arr(of(f, i.args[0])) && arr(of(f, i.args[1])) && %i[eq ne].include?(i.cond) # Array#== is elementwise
+            if i.op == :cmp && arr(of(f, i.args[0])) && arr(of(f, i.args[1])) && EQ_CONDS[i.cond] # Array#== is elementwise
               l, r = i.args; fn = fn(:__arr_eq)
               c = Inst.new(:call, [fn, l, r]); c.ty = :bool; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
               z = Inst.new(:const, [0]); z.ty = :int; z.block = i.block; i.block.insts.insert(i.block.insts.index(i), z)
               i.args = [c, z]; i.cond = i.cond == :eq ? :ne : :eq; changed = true # (a == b) is (eq_result != 0)
             end
-            if %i[add sub mul div mod cmp and or xor shl shr pow].include?(i.op) && (big?(of(f, i.args[0])) || big?(of(f, i.args[1]))) && !@no_big_rewrite && i.args.all? { |a| (ta = of(f, a)) && (big?(ta) || %i[int int? dyn float].include?(ta)) } # both operands typed and liftable
+            if BIG_REWRITE_OPS[i.op] && (big?(of(f, i.args[0])) || big?(of(f, i.args[1]))) && !@no_big_rewrite && i.args.all? { |a| (ta = of(f, a)) && (big?(ta) || BIG_OPERAND_TYPES[ta]) } # both operands typed and liftable
               big_op(f, i); changed = true
             end
             # 2**64 / 10**20: an integer power whose value cannot be 64-bit (both operands literal) is a Bignum
             if i.op == :pow && i.args.all? { _1.op == :const && _1.args[0].is_a?(Integer) } && i.args[1].args[0] >= 0 && (i.args[0].args[0] ** i.args[1].args[0]).then { |v| v > 2**62 || v < -2**62 } && !@no_big_rewrite
               big_op(f, i); changed = true
             end
-            if %i[add sub and or mul].include?(i.op) && arr(of(f, i.args[0])) && !big?(of(f, i.args[0])) && !(i.op == :mul && of(f, i.args[1]).nil?) # a + b, a - b, a & b, a | b, a * n on arrays (a * x waits for x's type: a count or a join separator)
-              fnm = i.op == :mul && of(f, i.args[1]) == :str ? :__arr_join : { add: :__arr_plus, sub: :__arr_minus, and: :__arr_and, or: :__arr_or, mul: :__arr_times }.fetch(i.op)
+            if (arr_fn = ARR_BIN_OPS[i.op]) && arr(of(f, i.args[0])) && !big?(of(f, i.args[0])) && !(i.op == :mul && of(f, i.args[1]).nil?) # a + b, a - b, a & b, a | b, a * n on arrays (a * x waits for x's type: a count or a join separator)
+              fnm = i.op == :mul && of(f, i.args[1]) == :str ? :__arr_join : arr_fn
               fn = fn(fnm); i.op = :call; i.args = [fn, *i.args]; i.ty = nil; changed = true
             end
             if @settled && i.op == :is_sym && ((t = of(f, i.args[0])) || true) then i.op = :const; i.args = [t == :sym ? 1 : 0]; i.ty = :bool; changed = true end
@@ -503,7 +551,7 @@ module Indus
               fn = fn(:__str_times); i.op = :call; i.args = [fn, *i.args]; i.ty = :str; changed = true
             end
             if true # by-type rewrites: the dyn-driven ones run as soon as a :dyn appears (dyn never narrows); the scalar-driven ones wait for @settled
-              if @settled && %i[alen apop].include?(i.op) && classes_of(of(f, i.args[0])) # length/pop guessed builtin at lowering on what is an object: the class's method
+              if @settled && ALEN_APOP_OPS[i.op] && classes_of(of(f, i.args[0])) # length/pop guessed builtin at lowering on what is an object: the class's method
                 nm = i.op == :alen ? :length : :pop
                 nm = :size if nm == :length && !classes_of(of(f, i.args[0])).any? { @classes[_1].find_method(:length) || @classes[_1].find_reader(:length) }
                 i.op = :mcall; i.args = [nm, i.args[0]]; i.ty = nil; bind(f, i); changed = true
@@ -511,7 +559,7 @@ module Indus
               if i.op == :alen && of(f, i.args[0]) == :dyn # length of a tagged value: by tag
                 i.op = :call; i.args = [fn(:__dyn_length), i.args[0]]; i.ty = :int; changed = true
               end
-              if @settled && %i[puts_v p_v print_v].include?(i.op) && (t = of(f, i.args[0])) && (arr(t) || hsh(t)) # p arr -> inspect; puts arr -> one element per line
+              if @settled && PRINT_OPS[i.op] && (t = of(f, i.args[0])) && (arr(t) || hsh(t)) # p arr -> inspect; puts arr -> one element per line
                 if i.op == :puts_v && arr(t)
                   i.op = :call; i.args = [fn(:__arr_puts), i.args[0]]; changed = true; next
                 end
@@ -523,7 +571,7 @@ module Indus
                 c = Inst.new(:call, [fn(:__quote), i.args[0]]); c.ty = :str; c.block = i.block
                 i.block.insts.insert(i.block.insts.index(i), c); i.args = [c]; i.op = :puts_str; changed = true
               end
-              if @settled && %i[puts_v p_v print_v].include?(i.op) && (t = of(f, i.args[0])) && (classes_of(t)) # puts obj: its to_s (or "#<Klass>")
+              if @settled && PRINT_OPS[i.op] && (t = of(f, i.args[0])) && (classes_of(t)) # puts obj: its to_s (or "#<Klass>")
                 cs = classes_of(t)
                 want = i.op == :p_v && cs.any? { @classes[_1].find_method(:inspect) } ? :inspect : :to_s # p obj: its inspect when it has one
                 if cs.any? { @classes[_1].find_method(want) }
@@ -582,8 +630,8 @@ module Indus
                 end
                 i.op = :raise; changed = true
               end
-              if %i[add sub mul div mod].include?(i.op) && numeric_coerce(f, i) then changed = true end # 5 + obj with obj.coerce: the protocol (before settle: the result's type changes)
-              if %i[add scat].include?(i.op) && of(f, i.args[0]) == :str && (cs = classes_of(of(f, i.args[1]))) # "s" + obj: obj.to_str, else TypeError
+              if ARITH_METHOD_NAMES[i.op] && numeric_coerce(f, i) then changed = true end # 5 + obj with obj.coerce: the protocol (before settle: the result's type changes)
+              if ADD_SCAT_OPS[i.op] && of(f, i.args[0]) == :str && (cs = classes_of(of(f, i.args[1]))) # "s" + obj: obj.to_str, else TypeError
                 if cs.all? { @classes[_1].find_method(:to_str) }
                   c = Inst.new(:mcall, [:to_str, i.args[1]]); c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c); bind(f, c)
                   i.args[1] = c; i.op = :scat; i.ty = :str; changed = true
@@ -592,8 +640,8 @@ module Indus
                   i.op = :call; i.args = [fn(:__raise_no_implicit), w]; i.ty = :str; changed = true
                 end
               end
-              if @settled && %i[add sub mul div mod].include?(i.op) && coerce_error(f, i) then changed = true end # 1.5 + "s": TypeError at run time
-              if @settled && %i[puts_v p_v print_v].include?(i.op) && of(f, i.args[0]) == :sym # puts :a -> "a"; p :a -> ":a"
+              if @settled && ARITH_METHOD_NAMES[i.op] && coerce_error(f, i) then changed = true end # 1.5 + "s": TypeError at run time
+              if @settled && PRINT_OPS[i.op] && of(f, i.args[0]) == :sym # puts :a -> "a"; p :a -> ":a"
                 c = Inst.new(:call, [fn(i.op == :p_v ? :__sym_inspect : :__sym_name), i.args[0]]); c.ty = :str; c.block = i.block
                 i.block.insts.insert(i.block.insts.index(i), c); i.args = [c]; i.op = i.op == :print_v ? :print_str : :puts_str; changed = true
               end
@@ -619,7 +667,7 @@ module Indus
                   end
                 end
               end
-              if %i[sappend scat bufappend lshift_or_append].include?(i.op) && of(f, i.args[1]) == :dyn && of(f, i.args[0]) != :dyn # must be a String at run time (a dyn receiver decides at run time)
+              if STR_APPEND_OPS[i.op] && of(f, i.args[1]) == :dyn && of(f, i.args[0]) != :dyn # must be a String at run time (a dyn receiver decides at run time)
                 c = Inst.new(:call, [fn(:__dyn_str), i.args[1]]); c.ty = :str; c.block = i.block
                 i.block.insts.insert(i.block.insts.index(i), c); i.args[1] = c; changed = true
               end
@@ -639,12 +687,12 @@ module Indus
                 c = Inst.new(:call, [fn(:__dyn_truthy), i.args[0]]); c.ty = :bool; c.block = i.block
                 i.block.insts.insert(i.block.insts.index(i), c); i.args[0] = c; i.routed = nil; changed = true
               end
-              if %i[add sub mul div cmp].include?(i.op) && i.routed != :logical_not && (of(f, i.args[0]) == :dyn || of(f, i.args[1]) == :dyn)
+              if DYN_BIN_OPS[i.op] && i.routed != :logical_not && (of(f, i.args[0]) == :dyn || of(f, i.args[1]) == :dyn)
                 dyn_op(f, i)
               end
               # a shift whose count is not known to be in range (negative counts shift the other way; a left shift past 63 bits
               # is a Bignum in Ruby): the helper decides at run time. The library (`__*`) shifts are written in range.
-              if %i[shl shr].include?(i.op) && !i.raw_shift && !f.name.to_s.start_with?("__") && of(f, i.args[0]) == :int && of(f, i.args[1]) == :int
+              if SHIFT_OPS[i.op] && !i.raw_shift && !f.name.to_s.start_with?("__") && of(f, i.args[0]) == :int && of(f, i.args[1]) == :int
                 n = i.args[1]
                 safe_count = n.op == :const && n.args[0].is_a?(Integer) && (0...63).cover?(n.args[0])
                 safe = safe_count && (i.op == :shr || i.args[0].op == :const && i.args[0].args[0].is_a?(Integer) && (i.args[0].args[0] << n.args[0]).bit_length < 63 || i.args[0].op == :and && i.args[0].args[1].op == :const && (i.args[0].args[1].args[0].bit_length + n.args[0]) < 63)
@@ -671,7 +719,7 @@ module Indus
                 end
                 changed = true
               end
-              if @settled && i.op == :hset && of(f, i.args[1]) == :str && !i.key_copied && !%i[sconst_ro scat sjoin itos sdup].include?(i.args[1].op) && !(i.args[1].op == :call && i.args[1].args[0].returns_fresh) # a String key: Ruby stores a frozen copy, so a later mutation of the variable does not reach the key
+              if @settled && i.op == :hset && of(f, i.args[1]) == :str && !i.key_copied && !FRESH_STR_KEY_OPS[i.args[1].op] && !(i.args[1].op == :call && i.args[1].args[0].returns_fresh) # a String key: Ruby stores a frozen copy, so a later mutation of the variable does not reach the key
                 d = Inst.new(:sdup, [i.args[1]]); d.ty = :str; d.block = i.block; i.block.insts.insert(i.block.insts.index(i), d)
                 i.args[1] = d; i.key_copied = true; changed = true
               end
@@ -691,7 +739,7 @@ module Indus
                 unless of(f, x) == :dyn then bx = Inst.new(:box, [x, of(f, x)]); bx.ty = :dyn; bx.block = i.block; i.block.insts.insert(i.block.insts.index(i), bx); x = bx end
                 i.op = :call; i.args = [fn(:__dyn_push), i.args[0], x]; i.ty = :dyn; changed = true
               end
-              if %i[idx idx_set].include?(i.op) && of(f, i.args[0]) == :dyn && of(f, i.args[1]) # v[k] / v[k] = x on a tagged value: by tag at run time (string, array or hash)
+              if IDX_OPS[i.op] && of(f, i.args[0]) == :dyn && of(f, i.args[1]) # v[k] / v[k] = x on a tagged value: by tag at run time (string, array or hash)
                 if i.args.size != (i.op == :idx ? 2 : 3)
                   message = "multi-argument indexing on a dynamic receiver: not supported"
                   string = Inst.new(:sconst, [message]); string.ty = :str; string.block = i.block
@@ -715,12 +763,12 @@ module Indus
                 end
                 changed = true
               end
-              if %i[aget aset alen apop].include?(i.op) && of(f, i.args[0]) == :dyn # a tagged value used as an array: unbox (trapping on another tag)
+              if ARR_READ_WRITE_OPS[i.op] && of(f, i.args[0]) == :dyn # a tagged value used as an array: unbox (trapping on another tag)
                 c = Inst.new(:call, [fn(:__dyn_arr), i.args[0]]); c.ty = [:arr, :dyn]; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
                 i.args[0] = c; changed = true
               end
               if i.op == :alen && hsh(of(f, i.args[0])) then i.op = :hcap; changed = true end # h.size guessed as an array length (hcap: the entry count)
-              if %i[aget alen].include?(i.op) && hsh(of(f, i.args[0])) # a hash iterated as an array (the lowering could not tell): its pairs
+              if AGET_ALEN_OPS[i.op] && hsh(of(f, i.args[0])) # a hash iterated as an array (the lowering could not tell): its pairs
                 h = i.args[0]
                 pairs = (@pairs_of ||= {})[h] ||= begin
                   c = Inst.new(:call, [fn(:__hash_to_a), h]); c.ty = [:arr, [:arr, :dyn]]; c.block = h.op == :param ? f.entry : h.block
@@ -729,11 +777,11 @@ module Indus
                 end
                 i.args[0] = pairs; changed = true
               end
-              if %i[hget hset hkey hkeys hcap hkey_at hval_at].include?(i.op) && of(f, i.args[0]) == :dyn
+              if HASH_OPS[i.op] && of(f, i.args[0]) == :dyn
                 c = Inst.new(:call, [fn(:__dyn_hash), i.args[0]]); c.ty = [:hash, :dyn, :dyn]; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
                 i.args[0] = c; changed = true
               end
-              if %i[and or xor shl shr mod].include?(i.op) && i.args.any? { of(f, _1) == :dyn } # integer-only operators: a tagged operand is unboxed (trapping on a non-integer)
+              if INT_ONLY_OPS[i.op] && i.args.any? { of(f, _1) == :dyn } # integer-only operators: a tagged operand is unboxed (trapping on a non-integer)
                 if i.op == :mod then dyn_op(f, i)
                 else
                   i.args = i.args.map { |a| of(f, a) == :dyn ? (c = Inst.new(:call, [fn(:__dyn_int), a]); c.ty = :int; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c); c) : a }
@@ -741,13 +789,13 @@ module Indus
                 changed = true
               end
               # integer positions of the raw and container ops: a tagged index is unboxed
-              int_slots = { aget: [1], aset: [1], ssub: [1, 2], rawst8: [1, 2], rawld8: [1], seq_char: [1] }[i.op]
+              int_slots = INT_SLOTS[i.op]
               int_slots&.each do |k|
                 next unless (a = i.args[k]).is_a?(Inst) && of(f, a) == :dyn
                 c = Inst.new(:call, [fn(:__dyn_int), a]); c.ty = :int; c.block = i.block; i.block.insts.insert(i.block.insts.index(i), c)
                 i.args[k] = c; changed = true
               end
-              dyn_print(f, i) if %i[puts_v p_v print_v inspect_v].include?(i.op) && of(f, i.args[0]) == :dyn
+              dyn_print(f, i) if DYN_PRINT_OPS[i.op] && of(f, i.args[0]) == :dyn
               # irreversible: a scalar may still widen to :dyn (a string element becoming tagged), so scalars wait for
               # the settled round; containers and objects go as soon as their type is known
               if @settled && i.op == :call && i.args[0].name.to_s.sub(/\$.*/, "") == "__arr_flatten" &&
@@ -798,7 +846,7 @@ module Indus
                 handle = Inst.new(:handle, [receiver]); handle.ty = :int; handle.block = i.block
                 i.block.insts.insert(i.block.insts.index(i), handle)
                 i.op = :call; i.args = [fn(:__source_value_guard), handle]; i.ty = nil
-              elsif %i[int int? float sym bool nil].include?(type) || hsh(type) || classes_of(type)
+              elsif SCALAR_SOURCE_TYPES[type] || hsh(type) || classes_of(type)
                 i.op = :const; i.args = [0]; i.ty = :nil
               else
                 raise "mutation through unsupported source-value representation: #{type.inspect}"
@@ -808,13 +856,13 @@ module Indus
               callee = i.args[0]
               # a tagged value's inspect/to_s may belong to a user class behind the tag: once the classes that flow into
               # tagged slots are known (settled), the tag decides -- object arm dispatches, the rest stays builtin
-              if @settled && !i.dyn_split && %i[__dyn_inspect __dyn_to_s].include?(callee.name) && (users = boxed_user_classes.select { |k| k.find_method(callee.name == :__dyn_inspect ? :inspect : :to_s) }).any?
+              if @settled && !i.dyn_split && DYN_STRINGIFY_NAMES[callee.name] && (users = boxed_user_classes.select { |k| k.find_method(callee.name == :__dyn_inspect ? :inspect : :to_s) }).any?
                 mname = callee.name == :__dyn_inspect ? :inspect : :to_s
                 split_dyn_object(f, i, i.args[1], users) { |un, ob| m = Inst.new(:mcall, [mname, un]); m.block = ob; ob.insts << m; m }
                 changed = true; next
               end
               # a hash printed before its keys were known (a writer typed after settle): the variant follows the key type
-              if %i[__hash_inspect __hash_inspect_sym __hash_inspect_dyn].include?(base = callee.name.to_s.sub(/\$\d+\z/, "").to_sym) && (ht = of(f, i.args[1])) && hsh(ht) && ht[1]
+              if HASH_INSPECT_NAMES[base = callee.name.to_s.sub(/\$\d+\z/, "").to_sym] && (ht = of(f, i.args[1])) && hsh(ht) && ht[1]
                 want = ht[1] == :sym ? :__hash_inspect_sym : ht[1] == :dyn ? :__hash_inspect_dyn : :__hash_inspect
                 if base != want then callee = i.args[0] = fn(want); changed = true end # (an instance of the right family stays)
               end
@@ -830,11 +878,11 @@ module Indus
                 i.op = :idx_set; i.args = i.args[1..]; i.ty = nil; i.bound_to = nil; changed = true
                 forget_params(callee, funcs); next
               end
-              if !@settled && i.routed && %i[sort min max].include?(i.routed) && callee.name.to_s =~ /\A__arr_(sort|min|max)(\$\d+)?\z/ && (rt = of(f, i.args[1])) && arr(rt) && rt[1] == :sym
+              if !@settled && i.routed && ROUTED_ORDER_NAMES[i.routed] && callee.name.to_s =~ /\A__arr_(sort|min|max)(\$\d+)?\z/ && (rt = of(f, i.args[1])) && arr(rt) && rt[1] == :sym
                 i.args[0] = fn(:"__arr_#{i.routed}_sym"); i.ty = nil; i.bound_to = nil; changed = true; next # symbols order by name, bound while the element type was unknown
               end
               if !@settled && i.routed && (fm = callee.name.to_s[/\A__(str|arr|hash|num)_/, 1]) && (rt = of(f, i.args[1])) && !prelude?(f)
-                kind_now = rt == :str ? "str" : arr(rt) ? "arr" : hsh(rt) ? "hash" : %i[int int? float].include?(rt) ? "num" : nil
+                kind_now = rt == :str ? "str" : arr(rt) ? "arr" : hsh(rt) ? "hash" : NUM_FAMILY_TYPES[rt] ? "num" : nil
                 if kind_now != fm && (rt == :dyn || kind_now)
                   mn = i.routed
                   i.op = :mcall; i.args = [mn, *i.args[1..]]; i.ty = nil; i.bound_to = nil; i.routed = nil; bind(f, i); changed = true
@@ -898,7 +946,7 @@ module Indus
                 @consts[c.args[0]] = join(@consts[c.args[0]], nt) if c.op == :gget
               end
             when :cell_new # the allocation inside the cell is what the GC scans: it takes the cell's inner type
-              if (ct = i.ty) && cell?(ct) && ct[1].is_a?(Array) && (a = i.args[0]).op != :param && a.ty != ct[1] && (a.ty.nil? || join(a.ty, ct[1]) == ct[1])
+              if (ct = i.ty) && cell?(ct) && ct[1].is_a?(Array) && (a = i.args[0]).op != :param && a.op != :const && a.ty != ct[1] && (a.ty.nil? || join(a.ty, ct[1]) == ct[1])
                 a.ty = ct[1]; changed = true
               end
             when :aset
@@ -913,11 +961,11 @@ module Indus
                   f.all.each { |u| swap_operand(u, a, cp) unless u.equal?(cp) }
                 else
                   a.op == :param ? f.ptypes[f.params.index(a)] = join_storage(f, cur, nt) : a.ty = join_storage(f, cur, nt)
-                  if %i[aget hget hval_at].include?(a.op) && (pt = of(f, a.args[0])) # an array read out of a container (rows[i] << x): the parent's element type widens with it
+                  if CONTAINER_ELEM_READ_OPS[a.op] && (pt = of(f, a.args[0])) # an array read out of a container (rows[i] << x): the parent's element type widens with it
                     jt = join(cur, nt)
                     npt = arr(pt) ? [:arr, join(pt[1], jt)] : hsh(pt) ? [:hash, pt[1], join(pt[2], jt)] : nil
                     if npt && npt != pt
-                      pr = a.args[0]; pr = pr.args[0] while %i[aset hset].include?(pr.op)
+                      pr = a.args[0]; pr = pr.args[0] while CONTAINER_SET_OPS[pr.op]
                       pr.op == :param ? f.ptypes[f.params.index(pr)] = npt : pr.ty = npt
                     end
                   end
@@ -1074,7 +1122,7 @@ module Indus
           sent = Inst.new(:const, [INT_NIL]); sent.ty = :int; sent.block = i.block; i.block.insts.insert(i.block.insts.index(i), sent)
           i.op = :cmp; i.args = [v, sent]; i.cond = cname == :NilClass ? :eq : :ne; i.ty = :bool; next
         end
-        if cname == :Numeric && !t.nil? && t != :dyn && !poly?(t) then i.op = :const; i.args = [%i[int int? float].include?(t) || (t.is_a?(Symbol) && @classes[t] && ancestor?(@classes[t], :Numeric)) ? 1 : 0]; i.ty = :bool; next end
+        if cname == :Numeric && !t.nil? && t != :dyn && !poly?(t) then i.op = :const; i.args = [%i[int int? float].include?(t) || big?(t) || (t.is_a?(Symbol) && @classes[t] && ancestor?(@classes[t], :Numeric)) ? 1 : 0]; i.ty = :bool; next end
         if cname == :Comparable && !t.nil? && t != :dyn && !poly?(t) then i.op = :const; i.args = [%i[int int? float str].include?(t) || (t.is_a?(Symbol) && @classes[t] && ancestor?(@classes[t], :Comparable)) ? 1 : 0]; i.ty = :bool; next end
         if %i[Object BasicObject Kernel].include?(cname) && !t.nil? then i.op = :const; i.args = [1]; i.ty = :bool; next end # everything is one
         if cname == :Enumerable && t && (arr(t) || hsh(t)) then i.op = :const; i.args = [1]; i.ty = :bool; next end
@@ -2128,8 +2176,8 @@ module Indus
       end
       t = :int if t == :int? # a nullable int used as a receiver: nil would have raised
       if name == :frozen? && args.empty? && t && !(classes_of(t) && classes_of(t).any? { @classes[_1].find_method(name) }) # respect actual class methods before the builtin answer
+        return unless @settled && !provisional?(f, recv)
         if @lower&.native_registry&.source_values? && (t == :str || arr(t))
-          return unless @settled && !provisional?(f, recv)
           assume_type(f, i, recv)
           handle = Inst.new(:handle, [recv]); handle.ty = :int; handle.block = i.block
           i.block.insts.insert(i.block.insts.index(i), handle)
@@ -2139,6 +2187,10 @@ module Indus
         if @lower&.native_registry&.source_values? && !%i[int int? float sym bool nil].include?(t)
           raise "frozen? through unsupported source-value representation: #{t.inspect}"
         end
+        if t == :dyn
+          raise "frozen? on dynamic receiver unsupported"
+        end
+        assume_type(f, i, recv)
         i.op = :const; i.args = [%i[int int? float sym nil bool].include?(t) ? 1 : 0]; i.ty = :bool; return
       end
       if %i[freeze dup clone itself].include?(name) && args.empty? && t && !(classes_of(t) && classes_of(t).any? { @classes[_1].find_method(name) })
@@ -2425,6 +2477,7 @@ module Indus
       arms = []
       each_method(klass) do |mname, kind, payload, arity|
         next unless arity == args.size
+        next if klass.native_origin && @lower&.native_registry&.inline_sealed_helper?(klass.native_origin, mname)
         arms << [@lower.sym_id(mname), kind, payload]
       end
       i.op = :sendsw; i.args = [arms, name_v, recv, *args]
@@ -2482,17 +2535,23 @@ module Indus
         assume_type(f, i, r)
         no_method_error(i, "undefined method '[]' for nil")
       elsif t == :nil then nil
-      elsif t == :int && i.args.size == 2 && !@settled.nil? && of(f, i.args[1]) == :int # n[k]: bit k
-        one = Inst.new(:const, [1]); one.ty = :int; one.block = i.block; i.block.insts.insert(i.block.insts.index(i), one)
-        sh = Inst.new(:shr, [r, i.args[1]]); sh.ty = :int; sh.block = i.block; i.block.insts.insert(i.block.insts.index(i), sh)
-        i.op = :and; i.args = [sh, one]; i.ty = :int
-      elsif t == :sym # :abc[0]: index the name
-        nm = Inst.new(:call, [fn(:__sym_name), r]); nm.ty = :str; nm.block = i.block; i.block.insts.insert(i.block.insts.index(i), nm)
-        i.args[0] = nm; i.ty = nil
       elsif @settled && %i[int int? float bool].include?(t) && i.op == :idx && i.args.size == 2 && i.args[1].op == :const && i.destructure
         # a block |x, y| over scalar elements: x takes the element, y is nil (Ruby's one-value destructuring)
+        return if provisional?(f, r)
+        assume_type(f, i, r)
         if i.args[1].args[0] == 0 then i.op = :nop; i.args = [r]; i.ty = t
         else i.op = :const; i.args = [0]; i.ty = :nil end
+      elsif t == :int && i.args.size == 2 && @settled && !provisional?(f, r) && of(f, i.args[1]) == :int && !provisional?(f, i.args[1]) # n[k]: bit k
+        assume_type(f, i, r)
+        one = Inst.new(:const, [1]); one.ty = :int; one.block = i.block; i.block.insts.insert(i.block.insts.index(i), one)
+        sh = Inst.new(:shr, [r, i.args[1]]); sh.ty = :int; sh.block = i.block; i.block.insts.insert(i.block.insts.index(i), sh)
+        assume_type(f, sh, i.args[1])
+        i.op = :and; i.args = [sh, one]; i.ty = :int
+      elsif t == :sym && @settled && !provisional?(f, r) # :abc[0]: index the name
+        nm = Inst.new(:call, [fn(:__sym_name), r]); nm.ty = :str; nm.block = i.block; i.block.insts.insert(i.block.insts.index(i), nm)
+        assume_type(f, nm, r)
+        i.args[0] = nm; i.ty = nil
+      elsif %i[int sym].include?(t) && (!@settled || provisional?(f, r) || (t == :int && i.args.size == 2 && provisional?(f, i.args[1]))) then nil
       elsif @settled then raise "[] on #{t.inspect}" end # a scalar before settling may be a provisional join: wait
     end
 
@@ -2598,7 +2657,7 @@ module Indus
       when :native_call then :int
       when :source_guard then :nil
       when :context_switch_value then :dyn
-      when :shl, :shr, :to_i, :alen, :ipow, :rawld, :rawld32, :gbase, :adrlbl, :rawst, :rawmmap, :rawmunmap, :context_switch, :context_capture, :trap, :fbits, :lsr, :clz, :umulh, :wmul, :wadd, :wsub, :handle then :int
+      when :shl, :shr, :to_i, :alen, :ipow, :rawld, :rawld32, :gbase, :adrlbl, :rawst, :rawmmap, :rawmunmap, :gc_native_call, :context_switch, :context_capture, :trap, :fbits, :lsr, :clz, :umulh, :wmul, :wadd, :wsub, :handle then :int
       when :cmp, :ucmp, :isa, :isa_dyn then :bool
       when :box then :dyn
       when :unbox then a[1]

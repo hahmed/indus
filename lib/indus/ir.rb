@@ -2,6 +2,7 @@
 module Indus
   class Inst
     attr_accessor :load_refusal # runtime loading: refuse only if the instruction survives reachability
+    attr_accessor :super_call # static super dispatch: must never be re-virtualized on a poly receiver
     attr_accessor :native_allocated # construction passed the registered native allocation stage
     attr_accessor :value_initialization # private canonical-value field initialization only
     attr_accessor :permanent_root # settled expected value type on a permanent root store
@@ -32,8 +33,10 @@ module Indus
     attr_reader :id
     @@n = 0
     def initialize(op, args = [], cond = nil) = (@op, @args, @cond, @id = op, args, cond, @@n += 1)
-    def term? = %i[br condbr ret].include?(op)
-    def call? = %i[native_call zcheck call mcall sascii sclen trap pcall dsend sendsw puts_i puts_s puts_str eputs_str clock sys try_push raise puts_bool puts_opt p_opt puts_nil puts_nil_word p_str print_i print_str putc anew aset onew ipow seam sconst scat sjoin sappend seq sne scmp itos stoi bool_to_s chr box sdup salloc cell_new mkbuf bufappend libm fpow hnew hget hset hkey hkeys ssub rawmmap rawmunmap gc_now context_switch context_switch_value].include?(op) || (op == :hrestore && args.size > 2 + (ngrown || 0)) # a restore with kept values calls rt_keep_*
+    TERM_OPS = { br: true, condbr: true, ret: true }.freeze
+    CALL_OPS = %i[native_call gc_native_call zcheck call mcall sascii sclen trap pcall dsend sendsw puts_i puts_s puts_str eputs_str clock sys try_push raise puts_bool puts_opt p_opt puts_nil puts_nil_word p_str print_i print_str putc anew aset onew ipow seam sconst scat sjoin sappend seq sne scmp itos stoi bool_to_s chr box sdup salloc cell_new mkbuf bufappend libm fpow hnew hget hset hkey hkeys ssub rawmmap rawmunmap gc_now context_switch context_switch_value].to_h { [_1, true] }.freeze
+    def term? = TERM_OPS[op] || false
+    def call? = CALL_OPS[op] || (op == :hrestore && args.size > 2 + (ngrown || 0)) # a restore with kept values calls rt_keep_*
     def float? = ty == :float
     def to_s = "v#{id}"
   end
@@ -67,7 +70,7 @@ module Indus
     attr_accessor :arity_info # a closure's parameter shape: { required:, optional: } (for Proc#arity)
     attr_accessor :method_of # a Method object: [owner class name or nil, method name, arity] -- a closure with introspection
     attr_reader :spare_base, :spare_ivars, :native_words
-    attr_accessor :native_origin, :native_allocator
+    attr_accessor :native_origin, :native_allocator, :native_gc_reclaimed
     attr_accessor :immutable, :internal_allocation, :internal_ivars # canonical value traits, not an object header
     attr_accessor :allocation_refusal # canonical class exists, but no proved native payload allocator
 
@@ -107,6 +110,7 @@ module Indus
       @native_origin = superclass&.native_origin
       @allocation_refusal = superclass&.allocation_refusal
       @native_allocator = superclass&.native_allocator
+      @native_gc_reclaimed = superclass&.native_gc_reclaimed
       @immutable = superclass&.immutable
       @internal_allocation = superclass&.internal_allocation
       @internal_ivars = superclass&.internal_ivars&.dup

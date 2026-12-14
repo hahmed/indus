@@ -12,11 +12,12 @@ module Indus
       __method__ __callee__
     ].freeze
 
-    def initialize(opaque_classes: [], singleton_classes: [], reference_methods: {}, prelude_lines: 0)
+    def initialize(opaque_classes: [], singleton_classes: [], reference_methods: {}, reference_own_methods: {}, prelude_lines: 0)
       @prelude_lines = prelude_lines
       @opaque_classes = opaque_classes
       @singleton_classes = singleton_classes.map(&:to_s)
       @reference_methods = reference_methods
+      @reference_own_methods = reference_own_methods
       @classes = {}
       @roots = []
       @declarations = {}
@@ -31,14 +32,13 @@ module Indus
       return node unless node.is_a?(Prism::Node)
       replacement = transform.call(node)
       return replacement unless replacement.equal?(node)
-      changes = {}
-      node.class.instance_method(:initialize).parameters.map(&:last).each do |field|
-        next if %i[source node_id location flags].include?(field) || !node.respond_to?(field)
+      changes = nil
+      Indus.ast_fields(node.class).each do |field|
         value = node.public_send(field)
         mapped = rewrite(value, &transform)
-        changes[field] = mapped unless mapped.equal?(value) || mapped == value
+        (changes ||= {})[field] = mapped unless mapped.equal?(value) || mapped == value
       end
-      changes.empty? ? node : node.copy(**changes)
+      changes ? node.copy(**changes) : node
     end
 
     def value_freeze?(node)
@@ -286,10 +286,13 @@ module Indus
           return @names.constant_present_at?(owner, key.unescaped, node.location.start_offset) if owner
         end
       end
-      if node.is_a?(Prism::CallNode) && node.name == :method_defined? && !node.block && node.arguments&.arguments&.size == 1 && node.arguments.arguments.first.is_a?(Prism::SymbolNode)
+      if node.is_a?(Prism::CallNode) && node.name == :method_defined? && !node.block &&
+          (args = node.arguments&.arguments) && (1..2).cover?(args.size) && args[0].is_a?(Prism::SymbolNode) &&
+          (args.size == 1 || args[1].is_a?(Prism::TrueNode) || args[1].is_a?(Prism::FalseNode))
         owner = @names.lookup_at(node.receiver, scopes, node.location.start_offset)
-        methods = owner && @reference_methods[owner.to_sym]
-        return methods.include?(node.arguments.arguments.first.unescaped.to_sym) if methods
+        table = args.size == 2 && args[1].is_a?(Prism::FalseNode) ? @reference_own_methods : @reference_methods
+        methods = owner && table[owner.to_sym]
+        return methods.include?(args[0].unescaped.to_sym) if methods
       end
       nil
     end

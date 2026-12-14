@@ -188,6 +188,8 @@ module Indus
           into.(a) if heap?(ty(f, v)) || (i.op == :hset && heap?(ty(f, k)))
         when :gset, :context_capture then so = true if heap?(ty(f, i.args[1]))
         when :context_switch_value then so = true if heap?(ty(f, i.args[2]))
+        when :gc_now then so = true
+        when :onew then so = true if i.args[0].native_gc_reclaimed
         when :call
           callee, *args = i.args
           so ||= callee.stores_other.nil? || callee.stores_other
@@ -201,7 +203,7 @@ module Indus
     # ---- tier 0
     def self.tier0(f)
       esc = escaped(f)
-      f.all.each { |i| i.stack = true if i.op == :onew && !esc[i] }
+      f.all.each { |i| i.stack = true if i.op == :onew && !esc[i] && !i.args[0].native_gc_reclaimed }
     end
 
     # ---- tier 1
@@ -322,6 +324,8 @@ module Indus
             if %i[aset hset].include?(i.op) && !own[o] && !fresh[o] then grown << i end # may have reallocated the container
           when :gset, :context_capture then return nil if heap?(ty(f, i.args[1]))
           when :context_switch_value then return nil if heap?(ty(f, i.args[2]))
+          when :onew then return nil if i.args[0].native_gc_reclaimed
+          when :gc_now then return nil
           when :ret then return nil if heap?(ty(f, i.args[0]))
           when :call
             callee, *args = i.args

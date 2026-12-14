@@ -36,6 +36,7 @@ module Indus
     def sym_id(name) = (@syms ||= {})[name.to_sym] ||= @syms.size + 1
 
     attr_accessor :native_registry
+    attr_reader :defs_by_func
 
     def initialize(src)
       @ast, @funcs, @classes, @consts = Lower.normalize(Prism.parse(src).value), {}, {}, {}
@@ -81,14 +82,13 @@ module Indus
       return node unless node.is_a?(Prism::Node)
       return node if node.is_a?(Prism::DefNode) || node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode) # a top-level local is not visible in a def / class body
       return Prism::ConstantReadNode.new(node.send(:source), 0, node.location, 0, names[node.name]) if node.is_a?(Prism::LocalVariableReadNode) && names.key?(node.name)
-      fields = node.class.instance_method(:initialize).parameters.map(&:last) - %i[source node_id location flags]
-      changed = false
-      vals = fields.map do |fl|
-        next nil unless node.respond_to?(fl)
-        v = node.public_send(fl); nv = rename_locals(v, names)
-        changed ||= !nv.equal?(v); [fl, nv]
-      end.compact
-      changed ? node.copy(**vals.to_h) : node
+      changes = nil
+      Indus.ast_fields(node.class).each do |fl|
+        v = node.public_send(fl)
+        nv = rename_locals(v, names)
+        (changes ||= {})[fl] = nv unless nv.equal?(v)
+      end
+      changes ? node.copy(**changes) : node
     end
 
     def self.onto_receiver(node, d, pname)
@@ -99,14 +99,12 @@ module Indus
       if node.is_a?(Prism::CallNode) && node.receiver.nil? && !node.name.to_s.end_with?("=") && !%i[puts p print raise require loop lambda proc format sprintf rand block_given? yield].include?(node.name) && !d.locals.include?(node.name) && !(d.parameters && (d.parameters.requireds.map(&:name) + d.parameters.optionals.map(&:name)).include?(node.name))
         node = node.copy(receiver: Prism::LocalVariableReadNode.new(src, 0, loc, 0, pname, 0))
       end
-      fields = node.class.instance_method(:initialize).parameters.map(&:last).reject { %i[source node_id location flags].include?(_1) }
-      changes = {}
-      fields.each do |fl|
-        next unless node.respond_to?(fl)
+      changes = nil
+      Indus.ast_fields(node.class).each do |fl|
         v = node.public_send(fl); nv = onto_receiver(v, d, pname)
-        changes[fl] = nv unless nv.equal?(v) || v.is_a?(Array) && nv == v
+        (changes ||= {})[fl] = nv unless nv.equal?(v) || v.is_a?(Array) && nv == v
       end
-      changes.empty? ? node : node.copy(**changes)
+      changes ? node.copy(**changes) : node
     end
 
     # Standalone class-body constant registration shares the existing constant
@@ -180,15 +178,13 @@ module Indus
         node = node.copy(parameters: Prism::BlockParametersNode.new(src, 0, loc, 0, params, [], nil, nil))
       end
       return Prism::LocalVariableReadNode.new(node.send(:source), 0, node.location, 0, :it, 0) if node.is_a?(Prism::ItLocalVariableReadNode)
-      fields = node.class.instance_method(:initialize).parameters.map(&:last).reject { %i[source node_id location flags].include?(_1) }
-      changes = {}
-      fields.each do |fl|
-        next unless node.respond_to?(fl)
+      changes = nil
+      Indus.ast_fields(node.class).each do |fl|
         v = node.public_send(fl)
         nv = normalize(v)
-        changes[fl] = nv unless nv.equal?(v) || v.is_a?(Array) && nv == v
+        (changes ||= {})[fl] = nv unless nv.equal?(v) || v.is_a?(Array) && nv == v
       end
-      changes.empty? ? node : node.copy(**changes)
+      changes ? node.copy(**changes) : node
     end
 
     def run
@@ -216,7 +212,7 @@ module Indus
         body = @ast.statements.body
       end
       opaque_classes = (native_registry&.class_contracts || {}).select { |_, allocator| allocator.nil? }.keys
-      families = BootstrapClasses.new(opaque_classes: opaque_classes, singleton_classes: (native_registry&.class_contracts || {}).keys, reference_methods: native_registry&.reference_methods || {}, prelude_lines: Lower.prelude_lines || 0)
+      families = BootstrapClasses.new(opaque_classes: opaque_classes, singleton_classes: (native_registry&.class_contracts || {}).keys, reference_methods: native_registry&.reference_methods || {}, reference_own_methods: native_registry&.reference_own_methods || {}, prelude_lines: Lower.prelude_lines || 0)
       @ast = families.expand(@ast)
       @family_freeze_sites = families.freeze_sites
       namespaces = Namespaces.new(opaque_classes: opaque_classes, managed_constants: native_registry&.managed_consts || []).index(@ast)
@@ -286,6 +282,8 @@ module Indus
         path = Prism::ConstantReadNode.new(src, 0, loc, 0, cname)
         [Prism::ModuleNode.new(src, 0, loc, 0, [], loc, path, a[0].block.body, loc, cname), st.copy(arguments: st.arguments.copy(arguments: [path]))]
       end
+      # Reopened `class Class` / `class Module` declarations: O(1) inactive when absent.
+      body = extract_meta_reopenings(body)
       # modules are namespaces: hoist their classes and constants to the top level
       mods = body.grep(Prism::ModuleNode)
       # modules nested in modules (module Tr; module CM; end; end) are hoisted: the inner name resolves on its own
@@ -298,10 +296,92 @@ module Indus
       # (one copy per including class -- typed for that class, like everything else here)
       @module_defs = {}
       mod_includes = {}
+      module_body_calls = %i[include extend private public protected module_function private_constant public_constant deprecate_constant].freeze
       mods.sort_by { _1.location.start_offset }.each do |m|
         name = m.constant_path.name
         stmts = m.body&.body || []
-        (@module_defs[name] ||= []).concat(stmts.grep(Prism::DefNode).reject { _1.receiver.is_a?(Prism::SelfNode) })
+        mod_list = (@module_defs[name] ||= [])
+        mod_visibility = :public
+        mod_bare_mf = false
+        lazy_mod_meta = lambda do
+          @mod_meta_cache ||= {}
+          @mod_meta_cache[name] ||= begin
+            all_stmts = mods.select { _1.constant_path.name == name }.flat_map { _1.body&.body || [] }
+            sdefs_map = all_stmts.grep(Prism::DefNode).select { _1.receiver.is_a?(Prism::SelfNode) }.to_h { [_1.name, true] }
+            all_stmts.grep(Prism::SingletonClassNode).each do |sc|
+              (sc.body&.body || []).grep(Prism::DefNode).each { |d| sdefs_map[d.name] = true }
+            end
+            ext = all_stmts.any? { |s| s.is_a?(Prism::CallNode) && s.receiver.nil? && s.name == :extend } ||
+              all_stmts.grep(Prism::SingletonClassNode).any? do |sc|
+                (sc.body&.body || []).any? { |s| s.is_a?(Prism::CallNode) && s.receiver.nil? && %i[include prepend extend].include?(s.name) }
+              end
+            [sdefs_map, ext]
+          end
+        end
+        stmts.each do |st|
+          case st
+          when Prism::DefNode
+            mod_list << st unless st.receiver.is_a?(Prism::SelfNode)
+          when Prism::AliasMethodNode
+            raise "module #{name}: alias needs literal symbol names" unless st.new_name.is_a?(Prism::SymbolNode) && st.old_name.is_a?(Prism::SymbolNode)
+            nn = st.new_name.unescaped.to_sym
+            on = st.old_name.unescaped.to_sym
+            own_sdefs, has_extend = lazy_mod_meta.call
+            raise "module #{name}: alias with method_added hook unsupported" if own_sdefs[:method_added]
+            raise "module #{name}: extend conflicts with alias" if has_extend
+            raise "module #{name}: alias under #{mod_bare_mf ? :module_function : mod_visibility} visibility unsupported" if mod_visibility != :public || mod_bare_mf
+            src_def = mod_list.reverse.find { _1.name == on }
+            raise "module #{name}: alias #{nn} #{on}: needs an earlier local def #{on}" unless src_def
+            unsafe_alias = lambda do |node|
+              next false unless node.is_a?(Prism::Node)
+              node.is_a?(Prism::SuperNode) || node.is_a?(Prism::ForwardingSuperNode) ||
+                (node.is_a?(Prism::CallNode) && %i[__method__ __callee__].include?(node.name)) ||
+                node.compact_child_nodes.any? { unsafe_alias.call(_1) }
+            end
+            raise "module #{name}: alias #{nn} #{on} with super or method reflection unsupported" if unsafe_alias.call(src_def)
+            copied = src_def.copy(name: nn)
+            @module_attr_ivars[copied] = @module_attr_ivars[src_def] if @module_attr_ivars&.key?(src_def)
+            mod_list << copied
+          when Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode,
+               Prism::ConstantWriteNode, Prism::InstanceVariableWriteNode, Prism::ClassVariableWriteNode,
+               Prism::StringNode, Prism::SymbolNode, Prism::IntegerNode,
+               Prism::FloatNode, Prism::TrueNode, Prism::FalseNode, Prism::NilNode
+            nil
+          when Prism::CallNode
+            if st.receiver.nil? && module_body_calls.include?(st.name)
+              mod_visibility = st.name if %i[private protected public].include?(st.name) && st.arguments.nil?
+              mod_bare_mf = true if st.name == :module_function && st.arguments.nil?
+            elsif st.receiver.nil? && %i[attr_reader attr_writer attr_accessor].include?(st.name)
+              own_sdefs, has_extend = lazy_mod_meta.call
+              raise "module #{name}: reopened Module##{st.name} conflicts with #{st.name}" if @module_reopen_defs.key?(st.name)
+              raise "module #{name}: own singleton method #{st.name} conflicts with Module##{st.name}" if own_sdefs[st.name]
+              raise "module #{name}: #{st.name} with method_added hook unsupported" if own_sdefs[:method_added]
+              raise "module #{name}: extend conflicts with #{st.name}" if has_extend
+              raise "module #{name}: #{st.name} under #{mod_bare_mf ? :module_function : mod_visibility} visibility unsupported" if mod_visibility != :public || mod_bare_mf
+              raise "module #{name}: #{st.name} block unsupported" if st.block
+              args = st.arguments&.arguments || []
+              raise "module #{name}: #{st.name} requires literal identifier arguments" if args.empty? || !args.all? { |a| (a.is_a?(Prism::SymbolNode) || a.is_a?(Prism::StringNode)) && /\A[a-zA-Z_]\w*\z/.match?(a.unescaped) }
+              synth_attr_defs(st.name, args, {}, mod_list)
+            elsif st.receiver.nil? && (d = @module_reopen_defs[st.name])
+              own_sdefs, has_extend = lazy_mod_meta.call
+              raise "module #{name}: own singleton method #{st.name} conflicts with reopened Module##{st.name}" if own_sdefs[st.name]
+              raise "module #{name}: own singleton method module_eval conflicts with reopened Module macro" if own_sdefs[:module_eval]
+              raise "module #{name}: reopened Module macro with method_added hook unsupported" if own_sdefs[:method_added]
+              raise "module #{name}: extend conflicts with reopened Module##{st.name}" if has_extend
+              raise "module #{name}: #{st.name} block unsupported" if st.block
+              raise "module #{name}: Module##{st.name} called before definition" if d.location.start_offset >= st.location.start_offset
+              raise "module #{name}: Module##{st.name} is not a closed macro" unless macro_body?(d)
+              env = bind_macro_env(name, d, st, {})
+              (d.body&.body || []).each { |inner| expand_module_macro_stmt(name, inner, env, mod_list, st.location.start_offset) }
+            elsif st.receiver.nil? && @class_reopen_defs[st.name]
+              raise "module #{name}: Class##{st.name} is not a Module method (line #{st.location.start_line})"
+            else
+              raise "unsupported in module body #{name}: #{st.name} (line #{st.location.start_line})"
+            end
+          else
+            raise "unsupported in module body #{name}: #{st.class} (line #{st.location.start_line})"
+          end
+        end
         # Reopening adds methods and includes; it does not replace the module's inventory.
         # `include M` inside a module body contributes M's defs transitively.
         (mod_includes[name] ||= []).concat(stmts.select { |st|
@@ -320,9 +400,10 @@ module Indus
       @mod_const_owners = Hash.new { |h, k| h[k] = [] }
       mods.each { |m| (m.body&.body || []).grep(Prism::ConstantWriteNode).each { |w| @mod_const_owners[w.name] << m.constant_path.name } }
       # a top-level `include M`: M's methods become top-level defs (main's methods), as Ruby makes them Object's
+      top_included_mods = []
       body = body.flat_map do |st|
         next [st] unless st.is_a?(Prism::CallNode) && st.name == :include && st.receiver.nil? && st.arguments&.arguments&.all? { _1.is_a?(Prism::ConstantReadNode) || _1.is_a?(Prism::ConstantPathNode) }
-        st.arguments.arguments.flat_map { |m| @module_defs[m.name] || raise("include #{m.name}: no such module") }
+        st.arguments.arguments.flat_map { |m| top_included_mods << m.name; @module_defs[m.name] || raise("include #{m.name}: no such module") }
       end
       defs = body.grep(Prism::DefNode).reject { _1.receiver && !_1.receiver.is_a?(Prism::SelfNode) } # def x.m stays a statement (a singleton site)
       # top-level define_method(:name) { |params| body } with a literal symbol and block: a def
@@ -355,6 +436,9 @@ module Indus
       cdefs = (body.grep(Prism::ClassNode) + mod_classes + nested).uniq # (nested was added above; the re-opening synthesised here is new)
       # a class opened several times (class A; ...; end ... class A; ...; end) is one class: the bodies
       # concatenated in order, the superclass from whichever body names it. (Whole program: every body is known.)
+      if cdefs.any? { %i[Class Module].include?(_1.constant_path.name) }
+        raise "nested reopening of Class or Module unsupported"
+      end
       if cdefs.any? { %i[Rational IndusSourceValue].include?(_1.constant_path.name) && (!_1.send(:source).equal?(@ast.send(:source)) || _1.location.end_line > (Lower.prelude_lines || 0)) }
         raise "canonical Rational reopening unsupported"
       end
@@ -529,7 +613,8 @@ module Indus
           end
         end
       end
-      # module_function :m (or bare, covering the defs below it): the instance method is also Module.m
+      # module_function :m (or bare, covering the defs below it): the instance method is also Module.m (and private when included)
+      @module_private_defs = {}.compare_by_identity
       mods.each do |m|
         stmts = m.body&.body || []
         bare = false
@@ -537,9 +622,10 @@ module Indus
           if st.is_a?(Prism::CallNode) && st.name == :module_function && st.receiver.nil?
             names = (st.arguments&.arguments || []).map { |a| a.is_a?(Prism::SymbolNode) ? a.unescaped.to_sym : raise("module_function needs symbols") }
             bare = true if names.empty?
-            names.each { |nm| d = stmts.grep(Prism::DefNode).find { _1.name == nm } or raise("module_function #{nm}: no such def"); sdefs << [m.constant_path.name, d] }
+            names.each { |nm| d = stmts.grep(Prism::DefNode).find { _1.name == nm } or raise("module_function #{nm}: no such def"); sdefs << [m.constant_path.name, d]; @module_private_defs[d] = true }
           elsif bare && st.is_a?(Prism::DefNode) && !st.receiver
             sdefs << [m.constant_path.name, st]
+            @module_private_defs[st] = true
           end
         end
       end
@@ -554,6 +640,59 @@ module Indus
             sdefs << [c.constant_path.name, d]; (@inherited_cm ||= {})[[c.constant_path.name, d.name]] = true
           end
           anc = sup_of[anc]
+        end
+      end
+      # Guard against silently skipping observable append_features/prepend_features/extend_object
+      # or unexecuted extended/included/prepended callbacks (O(1) inactive when absent).
+      feature_hooks = {}
+      mod_callbacks = {}
+      sdefs.each do |(owner, d)|
+        feature_hooks[[owner, d.name]] = true if %i[append_features prepend_features extend_object].include?(d.name)
+        mod_callbacks[[owner, d.name]] = true if %i[extended included prepended].include?(d.name) && !@structural_hooks&.any? { _1.equal?(d) }
+      end
+      unless feature_hooks.empty? && mod_callbacks.empty?
+        top_included_mods.each do |nm|
+          raise "include #{nm}: append_features override unsupported" if feature_hooks[[nm, :append_features]]
+          raise "include #{nm}: top-level included callback unsupported" if mod_callbacks[[nm, :included]]
+        end
+        (cdefs + mods).each do |decl|
+          is_mod = decl.is_a?(Prism::ModuleNode)
+          (decl.body&.body || []).each do |st|
+            if st.is_a?(Prism::SingletonClassNode)
+              (st.body&.body || []).each do |sc_st|
+                next unless sc_st.is_a?(Prism::CallNode) && sc_st.receiver.nil? && %i[include prepend].include?(sc_st.name) && sc_st.arguments
+                sc_st.arguments.arguments.each do |arg|
+                  next unless arg.is_a?(Prism::ConstantReadNode) || arg.is_a?(Prism::ConstantPathNode)
+                  nm = arg.name
+                  if sc_st.name == :include
+                    raise "class << self: include #{nm}: append_features override unsupported" if feature_hooks[[nm, :append_features]]
+                    raise "class << self: include #{nm}: included callback unsupported" if mod_callbacks[[nm, :included]]
+                  else
+                    raise "class << self: prepend #{nm}: prepend_features override unsupported" if feature_hooks[[nm, :prepend_features]]
+                    raise "class << self: prepend #{nm}: prepended callback unsupported" if mod_callbacks[[nm, :prepended]]
+                  end
+                end
+              end
+              next
+            end
+            next unless st.is_a?(Prism::CallNode) && st.receiver.nil? && %i[include prepend extend].include?(st.name) && st.arguments
+            st.arguments.arguments.each do |arg|
+              next unless arg.is_a?(Prism::ConstantReadNode) || arg.is_a?(Prism::ConstantPathNode)
+              nm = arg.name
+              if st.name == :include && feature_hooks[[nm, :append_features]]
+                raise "#{decl.constant_path.name}: include #{nm} with append_features override unsupported"
+              elsif st.name == :prepend && feature_hooks[[nm, :prepend_features]]
+                raise "#{decl.constant_path.name}: prepend #{nm} with prepend_features override unsupported"
+              elsif st.name == :extend && feature_hooks[[nm, :extend_object]]
+                raise "#{decl.constant_path.name}: extend #{nm} with extend_object override unsupported"
+              elsif st.name == :prepend && mod_callbacks[[nm, :prepended]]
+                raise "#{decl.constant_path.name}: prepend #{nm} with prepended callback unsupported"
+              elsif is_mod
+                cb = { extend: :extended, include: :included, prepend: :prepended }[st.name]
+                raise "module #{decl.constant_path.name}: #{st.name} #{nm} with #{cb} callback unsupported" if mod_callbacks[[nm, cb]]
+              end
+            end
+          end
         end
       end
       # constants written inside class bodies run before everything else
@@ -642,6 +781,13 @@ module Indus
       # a class method that yields (no &blk): inlined at `Owner.m { }` sites like an instance yielder, keyed Owner.m
       sdefs, yielding_sdefs = sdefs.partition { |(_, d)| !(yields?(d) && !d.parameters&.block) }
       yielding_sdefs.each { |owner, d| @yielders[:"#{owner}.#{d.name}"] = [nil, d, owner] }
+      if native_registry
+        sdefs.group_by { |(owner, d)| [owner, d.name] }.each do |(owner, name), list|
+          if list.size > 1 && native_registry.inline_class?(owner) && native_registry.inline_factories(owner).key?(name)
+            raise Native::Error, "native inline factory redefined: #{owner}.#{name}"
+          end
+        end
+      end
       sdefs.each do |owner, d|
         ps = d.parameters
         f = @funcs[:"#{owner}.#{d.name}"] = Func.new(:"#{owner}.#{d.name}", def_param_names(d).size)
@@ -734,6 +880,7 @@ module Indus
         contracts = native_registry&.class_contracts || {}
         if contracts.key?(k.name)
           k.native_origin, k.native_allocator = k.name, contracts[k.name]
+          k.native_gc_reclaimed = !!native_registry&.arena_gc_contract(k.name)
         end
         k.add_native_words(native_registry&.word_layouts&.fetch(k.name, []) || [])
         # every @ivar this class body writes, registered now: a subclass declared below copies
@@ -932,7 +1079,8 @@ module Indus
     # Class-body metaprogramming is evaluated at compile time. `ct` is the
     # compile-time environment: block variables bound to literal symbols by
     # an unrolled `[:a, :b].each do |f| ... end`.
-    def class_body_call(k, st, ct, methods)
+    def class_body_call(k, st, ct, methods, call_offset = nil)
+      call_offset ||= st.location.start_offset
       if st.is_a?(Prism::CallNode) && st.name == :deprecate_constant
         raise "unproven deprecate_constant declaration" unless @deprecation_markers[[k.name, st.location.start_offset]]
         return
@@ -940,23 +1088,13 @@ module Indus
       # `attribute :email` in a class body, where `def self.attribute(n)` is a class method of this class or an ancestor
       # and every argument is a compile-time value: a class-level macro -- the method's body is unrolled here with its
       # parameters bound to the literals, so define_method / attr_* / instance_variable_get("@#{n}") in it resolve statically
-      if st.is_a?(Prism::CallNode) && st.receiver.nil? && !%i[attr_accessor attr_reader attr_writer define_method include extend prepend each each_with_index private public protected alias_method module_function].include?(st.name) && (d = class_macro_def(k, st.name))
-        args = (st.arguments&.arguments || []).dup
-        kw = args.last.is_a?(Prism::KeywordHashNode) ? args.pop : nil
-        ps = d.parameters
-        reqs = ps&.requireds&.map(&:name) || []
-        opts = ps&.optionals || []
-        raise "#{k.name}.#{st.name}: a class-level call with #{args.size} arguments for #{reqs.size} parameters" if args.size < reqs.size || args.size > reqs.size + opts.size && !ps&.rest
-        env = ct.dup
-        reqs.each_with_index { |nm, ix| env[nm] = ct_value(args[ix], ct) }
-        opts.each_with_index { |o, ix| env[o.name] = args[reqs.size + ix] ? ct_value(args[reqs.size + ix], ct) : ct_value(o.value, env) }
-        env[ps.rest.name] = args[(reqs.size + opts.size)..].map { ct_value(_1, ct) } if ps&.rest.is_a?(Prism::RestParameterNode) && ps.rest.name
-        given = (kw&.elements || []).to_h { |el| [el.key.unescaped.to_sym, el.value] }
-        (ps&.keywords || []).each { |kp| env[kp.name] = given.key?(kp.name) ? ct_value(given[kp.name], ct) : (kp.respond_to?(:value) && kp.value ? ct_value(kp.value, env) : raise("#{k.name}.#{st.name}: missing keyword #{kp.name}")) }
+      if st.is_a?(Prism::CallNode) && st.receiver.nil? && !%i[attr_accessor attr_reader attr_writer define_method include extend prepend each each_with_index private public protected alias_method module_function].include?(st.name) && (d = class_macro_def(k, st.name, call_offset))
+        raise "#{k.name}.#{st.name}: block argument to class macro unsupported" if st.block && (@class_reopen_defs[st.name]&.equal?(d) || @module_reopen_defs[st.name]&.equal?(d))
+        env = bind_macro_env(k.name, d, st, ct)
         (@macro_depth = (@macro_depth || 0) + 1) < 8 or raise "#{k.name}.#{st.name}: class-level macros nest too deep"
         body = d.body&.body || []
         body = body.flat_map { |b| b.is_a?(Prism::ParenthesesNode) ? (b.body&.body || []) : [b] }
-        body.each { |inner| class_body_call(k, inner, env, methods) }
+        body.each { |inner| class_body_call(k, inner, env, methods, call_offset) }
         @macro_depth -= 1
         return
       end
@@ -989,7 +1127,33 @@ module Indus
         elements.each_with_index do |el, ix|
           env = ct.merge(var => (el.is_a?(Prism::Node) ? (el.is_a?(Prism::StringNode) ? el.unescaped : ct_symbol(el, ct)) : el)) # a %w element stays a String in the body; a ct value is itself
           env[ivar] = ix if ivar
-          (blk.body&.body || []).each { |inner| class_body_call(k, inner, env, methods) }
+          (blk.body&.body || []).each { |inner| class_body_call(k, inner, env, methods, call_offset) }
+        end
+      when :module_eval
+        anc = k
+        while anc
+          if @funcs[:"#{anc.name}.method_added"] || @yielders&.[](:"#{anc.name}.method_added")
+            raise "#{k.name}.module_eval: with method_added hook unsupported"
+          end
+          if @funcs[:"#{anc.name}.module_eval"] || @yielders&.[](:"#{anc.name}.module_eval")
+            raise "#{k.name}.module_eval: overridden by #{anc.name}.module_eval"
+          end
+          anc = anc.superclass
+        end
+        parse_macro_module_eval(k.name, st, ct).each do |d|
+          if @reopened&.include?(k.name) && (k.methods[d.name]&.cls == k || k.readers[d.name] || k.writers[d.name])
+            raise "#{k.name}##{d.name}: module_eval redefinition in reopened class unsupported"
+          end
+          assigned_ivars(d).each { k.ivar(_1) }
+          (k.nullable_ivars ||= []).concat(or_written_ivars(d)).uniq!
+          ps = d.parameters
+          f = Func.new(:"#{k.name}##{d.name}#{k.methods[d.name] ? "'" * (1 + k.methods[d.name].name.to_s.count("'")) : ""}", 1 + def_param_names(d).size)
+          f.rest = true if ps&.rest.is_a?(Prism::RestParameterNode)
+          f.shadowed = k.methods[d.name] if k.methods[d.name]&.cls == k
+          f.cls = k; k.methods[d.name] = f; methods << [k, d, f]; @defs_by_func[f] = d
+          (@macro_generated_defs ||= {}.compare_by_identity)[d] = true
+          k.readers.delete(d.name); k.writers.delete(d.name)
+          k.hidden&.delete(d.name)
         end
       when :extend then nil # handled in run (the module's defs became class methods)
       else raise "unsupported in class body: #{st.name}"
@@ -1034,14 +1198,28 @@ module Indus
     # an ivar named through a class-level macro's parameter: a real field of every instance, whether or not set yet
     def macro_field?(iv) = @ct && !@ct.empty?
 
-    def class_macro_def(k, name)
+    def class_macro_def(k, name, call_offset = nil)
       c = k
       while c
+        return nil if @yielders&.[](:"#{c.name}.#{name}")
         f = @funcs[:"#{c.name}.#{name}"]
-        return @defs_by_func[f] if f && @defs_by_func[f] && macro_body?(@defs_by_func[f])
+        if f && @defs_by_func[f]
+          return macro_body?(@defs_by_func[f]) ? @defs_by_func[f] : nil
+        end
         c = c.superclass
       end
-      nil
+      return nil if @class_reopen_defs.empty? && @module_reopen_defs.empty?
+      d = @class_reopen_defs[name] || @module_reopen_defs[name]
+      return nil unless d
+      if call_offset && d.location.start_offset >= call_offset
+        raise "#{k.name}.#{name}: reopened Class/Module method called before definition"
+      end
+      anc = k
+      while anc
+        raise "#{k.name}.#{name}: reopened Class/Module macro with method_added hook unsupported" if @funcs[:"#{anc.name}.method_added"]
+        anc = anc.superclass
+      end
+      macro_body?(d) ? d : nil
     end
     MACRO_CALLS = %i[define_method attr_accessor attr_reader attr_writer alias_method private public protected].freeze
     def macro_body?(d, depth = 0)
@@ -1051,12 +1229,14 @@ module Indus
     def macro_stmt?(s, d, depth)
       return false unless s.is_a?(Prism::CallNode)
       return true if s.receiver.nil? && MACRO_CALLS.include?(s.name)
+      return true if s.receiver.nil? && s.name == :module_eval && !s.block && s.arguments&.arguments&.size&.between?(1, 3)
       # names.each { |n| attribute(n) } over a parameter: unrolled over the compile-time array
       if s.name == :each && s.receiver.is_a?(Prism::LocalVariableReadNode) && s.block.is_a?(Prism::BlockNode)
         return (s.block.body&.body || []).all? { |b| macro_stmt?(b, d, depth) }
       end
       return false unless s.receiver.nil? && depth < 4
-      @sdef_nodes&.[](s.name)&.any? { |d2| !d2.equal?(d) && macro_body?(d2, depth + 1) } || false # a call to another class-level macro
+      (@sdef_nodes&.[](s.name) || []).any? { |d2| !d2.equal?(d) && macro_body?(d2, depth + 1) } ||
+        ((d2 = @class_reopen_defs&.[](s.name) || @module_reopen_defs&.[](s.name)) && !d2.equal?(d) && macro_body?(d2, depth + 1)) || false
     end
 
     # a Symbol known at compile time: literal, interpolated from ct, or a ct variable
@@ -1256,11 +1436,16 @@ module Indus
         pre = @cur; emit(:br, [rh])
         rphis = @locals.to_h { |nm, v| ph = rh.phi; ph.args << [pre, v]; [nm, ph] }
         @locals = rphis.dup; @cur = rh
-        outer_retry, @retry = @retry, { head: rh, sites: [] }
+        outer_retry, @retry = @retry, { head: rh, sites: [], try_depth: (@try_stack || []).size, has_ensure: !ensure_body.empty? }
+      end
+      assigned_locals_plain(stmts).uniq.each do |nm|
+        shared_cell(nm) if shared?(nm)
       end
       before = @locals.dup
       tp = emit(:try_push, [hb])
+      (@try_stack ||= []).push({ tp: tp, ensure_body: ensure_body })
       bv = block_given? ? yield : (stmts.map { expr(_1) }.last || const(0))
+      @try_stack.pop
       emit(:try_pop, [tp])
       ensure_body.each { expr(_1) }
       bend, blocals = @cur, @locals; emit(:br, [mb]) unless @cur.term
@@ -1289,8 +1474,11 @@ module Indus
             @locals[lname(ref.name)] = exc
           end
         end
-        rv = body.map { expr(_1) }.last || const(0)
-        ensure_body.each { expr(_1) }
+        rv = if ensure_body.empty?
+          body.map { expr(_1) }.last || const(0)
+        else
+          begin_expr(nil, stmts: body, rescues: [], ensure_body: ensure_body)
+        end
         ends << [@cur, @locals, rv] unless @cur.term
         emit(:br, [mb]) unless @cur.term
         @cur = nb; @locals = before.dup
@@ -1310,6 +1498,202 @@ module Indus
       ph
     end
 
+
+    CORE_CLASS_MODULE_METHODS = %i[
+      new allocate superclass inherited
+      include prepend extend append_features prepend_features extend_object
+      included prepended extended method_added singleton_method_added
+      method_removed method_undefined const_added
+      const_get const_set const_defined? remove_const constants const_missing
+      define_method define_singleton_method attr_reader attr_writer attr_accessor
+      alias_method remove_method undef_method private public protected
+      module_function private_class_method public_class_method private_constant
+      deprecate_constant autoload autoload?
+      class_eval module_eval class_exec module_exec instance_eval instance_exec
+      name to_s inspect ancestors included_modules < <= > >= == === <=>
+      instance_method public_instance_method instance_methods public_instance_methods
+      private_instance_methods protected_instance_methods method_defined?
+      public_method_defined? private_method_defined? protected_method_defined?
+      class_variables class_variable_get class_variable_set class_variable_defined?
+      singleton_class singleton_class? freeze
+    ].freeze
+
+    def extract_meta_reopenings(stmts)
+      @class_reopen_defs = {}
+      @module_reopen_defs = {}
+      meta, rest = stmts.partition { |st| st.is_a?(Prism::ClassNode) && %i[Class Module].include?(st.constant_path.name) }
+      meta.each do |c|
+        cname = c.constant_path.name
+        raise "reopened #{cname}: explicit superclass unsupported" if c.superclass
+        table = cname == :Class ? @class_reopen_defs : @module_reopen_defs
+        (c.body&.body || []).each do |st|
+          unless st.is_a?(Prism::DefNode) && st.receiver.nil?
+            raise "reopened #{cname}: only instance def is supported (got #{st.class})"
+          end
+          if CORE_CLASS_MODULE_METHODS.include?(st.name)
+            raise "reopened #{cname}##{st.name}: overriding core method unsupported"
+          end
+          if table.key?(st.name)
+            raise "reopened #{cname}##{st.name}: duplicate definition unsupported"
+          end
+          table[st.name] = st
+        end
+      end
+      rest
+    end
+
+    def bind_macro_env(owner_name, d, st, ct)
+      args = (st.arguments&.arguments || []).dup
+      kw = args.last.is_a?(Prism::KeywordHashNode) ? args.pop : nil
+      ps = d.parameters
+      raise "#{owner_name}.#{st.name}: **kwrest macro parameter unsupported" if ps&.keyword_rest
+      raise "#{owner_name}.#{st.name}: &block macro parameter unsupported" if ps&.block
+      raise "#{owner_name}.#{st.name}: post-rest macro parameter unsupported" if ps&.posts&.any?
+      reqs = ps&.requireds&.map(&:name) || []
+      opts = ps&.optionals || []
+      raise "#{owner_name}.#{st.name}: a class-level call with #{args.size} arguments for #{reqs.size} parameters" if args.size < reqs.size || args.size > reqs.size + opts.size && !ps&.rest
+      env = ct.dup
+      reqs.each_with_index { |nm, ix| env[nm] = ct_value(args[ix], ct) }
+      opts.each_with_index { |o, ix| env[o.name] = args[reqs.size + ix] ? ct_value(args[reqs.size + ix], ct) : ct_value(o.value, env) }
+      env[ps.rest.name] = args[(reqs.size + opts.size)..].map { ct_value(_1, ct) } if ps&.rest.is_a?(Prism::RestParameterNode) && ps.rest.name
+      given = {}
+      (kw&.elements || []).each do |el|
+        unless el.is_a?(Prism::AssocNode) && el.key.is_a?(Prism::SymbolNode)
+          raise "#{owner_name}.#{st.name}: non-literal keyword argument unsupported"
+        end
+        given[el.key.unescaped.to_sym] = el.value
+      end
+      expected_kw = (ps&.keywords || []).map(&:name)
+      unknown = given.keys - expected_kw
+      raise "#{owner_name}.#{st.name}: unknown keyword #{unknown.first}" unless unknown.empty?
+      (ps&.keywords || []).each { |kp| env[kp.name] = given.key?(kp.name) ? ct_value(given[kp.name], ct) : (kp.respond_to?(:value) && kp.value ? ct_value(kp.value, env) : raise("#{owner_name}.#{st.name}: missing keyword #{kp.name}")) }
+      env
+    end
+
+    def synth_attr_defs(kind, args, ct, out)
+      args.each do |sym|
+        nm = ct_symbol(sym, ct)
+        src = sym.send(:source); loc = sym.location
+        ivar = Prism::InstanceVariableReadNode.new(src, 0, loc, 0, :"@#{nm}")
+        if %i[attr_accessor attr_reader].include?(kind)
+          d = Prism::DefNode.new(src, 0, loc, 0, nm, loc, nil, nil, Prism::StatementsNode.new(src, 0, loc, 0, [ivar]), [], loc, nil, nil, nil, nil, nil)
+          (@module_attr_ivars ||= {}.compare_by_identity)[d] = :"@#{nm}"
+          out << d
+        end
+        if %i[attr_accessor attr_writer].include?(kind)
+          prm = Prism::RequiredParameterNode.new(src, 0, loc, 0, :v)
+          ps = Prism::ParametersNode.new(src, 0, loc, 0, [prm], [], nil, [], [], nil, nil)
+          w = Prism::InstanceVariableWriteNode.new(src, 0, loc, 0, :"@#{nm}", loc, Prism::LocalVariableReadNode.new(src, 0, loc, 0, :v, 0), loc)
+          d = Prism::DefNode.new(src, 0, loc, 0, :"#{nm}=", loc, nil, ps, Prism::StatementsNode.new(src, 0, loc, 0, [w]), [:v], loc, nil, nil, nil, nil, nil)
+          (@module_attr_ivars ||= {}.compare_by_identity)[d] = :"@#{nm}"
+          out << d
+        end
+      end
+    end
+
+    def expand_module_macro_stmt(mod_name, st, ct, out, call_offset, depth = 0)
+      raise "module #{mod_name}: macro nesting too deep" if depth >= 8
+      raise "module #{mod_name}: unsupported statement in Module macro (#{st.class})" unless st.is_a?(Prism::CallNode)
+      if st.receiver.nil? && %i[attr_accessor attr_reader attr_writer].include?(st.name)
+        raise "module #{mod_name}: #{st.name} block unsupported" if st.block
+        synth_attr_defs(st.name, st.arguments&.arguments || [], ct, out)
+        return
+      end
+      if st.name == :each && st.receiver.is_a?(Prism::LocalVariableReadNode) && ct[st.receiver.name].is_a?(Array) && st.block.is_a?(Prism::BlockNode)
+        var, ivar = st.block.parameters.parameters.requireds.map(&:name)
+        ct[st.receiver.name].each_with_index do |el, ix|
+          env = ct.merge(var => el)
+          env[ivar] = ix if ivar
+          (st.block.body&.body || []).each { |inner| expand_module_macro_stmt(mod_name, inner, env, out, call_offset, depth + 1) }
+        end
+        return
+      end
+      if st.receiver.nil? && st.name == :module_eval
+        out.concat(parse_macro_module_eval(mod_name, st, ct))
+        return
+      end
+      if st.receiver.nil? && (nested = @module_reopen_defs[st.name])
+        raise "module #{mod_name}: #{st.name} block unsupported" if st.block
+        raise "module #{mod_name}: Module##{st.name} called before definition" if nested.location.start_offset >= call_offset
+        raise "module #{mod_name}: Module##{st.name} is not a closed macro" unless macro_body?(nested)
+        env = bind_macro_env(mod_name, nested, st, ct)
+        (nested.body&.body || []).each { |inner| expand_module_macro_stmt(mod_name, inner, env, out, call_offset, depth + 1) }
+        return
+      end
+      raise "module #{mod_name}: unsupported operation #{st.name} in Module macro"
+    end
+
+    def ct_eval_string(node, ct)
+      case node
+      when Prism::StringNode then node.unescaped
+      when Prism::InterpolatedStringNode
+        node.parts.map do |part|
+          case part
+          when Prism::StringNode then part.unescaped
+          when Prism::EmbeddedStatementsNode
+            stmts = part.statements&.body || []
+            raise "module_eval interpolation requires one compile-time expression" unless stmts.size == 1
+            ct_symbol(stmts.first, ct).to_s
+          else
+            raise "module_eval interpolation unsupported: #{part.class}"
+          end
+        end.join
+      else
+        raise "module_eval requires a compile-time string (got #{node.class})"
+      end
+    end
+
+    def ct_eval_file_arg?(node)
+      node.is_a?(Prism::StringNode) || node.is_a?(Prism::SourceFileNode)
+    end
+
+    def ct_eval_line_arg?(node)
+      return true if node.is_a?(Prism::IntegerNode) || node.is_a?(Prism::SourceLineNode)
+      node.is_a?(Prism::CallNode) && %i[+ -].include?(node.name) && !node.block &&
+        node.arguments&.arguments&.size == 1 && ct_eval_line_arg?(node.receiver) && ct_eval_line_arg?(node.arguments.arguments.first)
+    end
+
+    def parse_macro_module_eval(owner_name, st, ct)
+      raise "#{owner_name}.module_eval: block form unsupported" if st.block
+      args = st.arguments&.arguments || []
+      raise "#{owner_name}.module_eval: expected 1..3 arguments" unless args.size.between?(1, 3)
+      raise "#{owner_name}.module_eval: file argument must be a literal" if args.size >= 2 && !ct_eval_file_arg?(args[1])
+      raise "#{owner_name}.module_eval: line argument must be a literal" if args.size >= 3 && !ct_eval_line_arg?(args[2])
+      code = ct_eval_string(args[0], ct)
+      # Parse strictly above Lower.prelude_lines so generated nodes never inherit prelude line provenance.
+      parsed = Prism.parse(code, line: (Lower.prelude_lines || 0) + 1)
+      raise "#{owner_name}.module_eval: syntax error: #{parsed.errors.first.message}" unless parsed.success?
+      stmts = parsed.value.statements.body
+      raise "#{owner_name}.module_eval: empty body unsupported" if stmts.empty?
+      stmts.each do |node|
+        unless node.is_a?(Prism::DefNode) && node.receiver.nil?
+          raise "#{owner_name}.module_eval: only plain instance def is supported (got #{node.class})"
+        end
+        raise "#{owner_name}.module_eval: internal __-prefixed def unsupported (#{node.name})" if node.name.to_s.start_with?("__")
+        raise "#{owner_name}.module_eval: yielding def unsupported (#{node.name})" if yields?(node)
+        check_safe = lambda do |part|
+          return unless part.is_a?(Prism::Node)
+          if part.is_a?(Prism::CallNode) && (part.name.to_s.start_with?("__") || %i[send public_send __send__].include?(part.name))
+            raise "#{owner_name}.module_eval: forbidden helper/dispatch call #{part.name}"
+          end
+          if (part.is_a?(Prism::SymbolNode) || part.is_a?(Prism::StringNode)) && part.unescaped.start_with?("__")
+            raise "#{owner_name}.module_eval: internal __-prefixed literal forbidden"
+          end
+          if part.class.name.start_with?("Prism::GlobalVariable") && part.name.to_s.start_with?("$__")
+            raise "#{owner_name}.module_eval: internal global #{part.name} forbidden"
+          end
+          if part.is_a?(Prism::ConstantReadNode) || part.is_a?(Prism::ConstantPathNode)
+            raise "#{owner_name}.module_eval: constant reference #{part.slice} unsupported"
+          end
+          if part.is_a?(Prism::ClassNode) || part.is_a?(Prism::ModuleNode) || part.is_a?(Prism::SingletonClassNode)
+            raise "#{owner_name}.module_eval: nested declaration #{part.class} forbidden"
+          end
+          part.compact_child_nodes.each { check_safe.call(_1) }
+        end
+        check_safe.call(node)
+      end
+      stmts
+    end
 
     # a class body's statements, registered into k: defs, mixins, attr_* and friends
     def runtime_class_effect?(node)
@@ -1363,6 +1747,16 @@ module Indus
       end
       (mixed_in + stmts.grep(Prism::DefNode) + prepended_defs).each { |d| assigned_ivars(d).each { k.ivar(_1) } } # every field known before any method is lowered
       (k.nullable_ivars ||= []).concat((mixed_in + stmts.grep(Prism::DefNode) + prepended_defs).flat_map { or_written_ivars(_1) }).uniq!
+      if @has_module_attrs && k.superclass && @has_module_attrs[k.superclass.name]
+        @has_module_attrs[k.name] = true
+      end
+      if @module_attr_ivars
+        attr_ivars = (mixed_in + prepended_defs).filter_map { |d| @module_attr_ivars[d] }.uniq
+        unless attr_ivars.empty?
+          k.nullable_ivars.concat(attr_ivars).uniq!
+          (@has_module_attrs ||= {})[k.name] = true
+        end
+      end
       @visibility = nil
       (mixed_in + stmts + prepended_defs).each do |st|
         next if @class_effects&.key?(st)
@@ -1378,17 +1772,22 @@ module Indus
           f = Func.new(:"#{k.name}##{st.name}#{k.methods[st.name] ? "'" * (1 + k.methods[st.name].name.to_s.count("'")) : ""}", 1 + def_param_names(st).size)
           f.rest = true if ps&.rest.is_a?(Prism::RestParameterNode)
           if (prev = k.methods[st.name]) && prev.cls == k && !(mixed_in + prepended_defs).include?(st) && !(mixed_in + prepended_defs).include?(@defs_by_func[prev])
-            # the same class defines the method again (a later re-opening): a version. Callers bind to the first;
-            # the method is patchable and a `redefine` at the re-opening's position points its slot at this body.
-            primary = prev.primary || prev
-            f.name = :"#{k.name}##{st.name}@v#{(primary.versions || []).size + 1}" # one label per version
-            f.primary = primary; (primary.versions ||= []) << f; primary.patchable = true
-            f.cls = k; methods << [k, st, f]; @defs_by_func[f] = st
-            next
+            if @macro_generated_defs&.key?(@defs_by_func[prev])
+              raise "#{k.name}##{st.name}: redefining module_eval-generated method in reopened class unsupported" if @reopened&.include?(k.name)
+            else
+              # the same class defines the method again (a later re-opening): a version. Callers bind to the first;
+              # the method is patchable and a `redefine` at the re-opening's position points its slot at this body.
+              primary = prev.primary || prev
+              f.name = :"#{k.name}##{st.name}@v#{(primary.versions || []).size + 1}" # one label per version
+              f.primary = primary; (primary.versions ||= []) << f; primary.patchable = true
+              f.cls = k; methods << [k, st, f]; @defs_by_func[f] = st
+              next
+            end
           end
           f.shadowed = k.methods[st.name] if k.methods[st.name]&.cls == k
           f.cls = k; k.methods[st.name] = f; methods << [k, st, f]; @defs_by_func[f] = st
-          (k.hidden ||= {})[st.name] = @visibility if @visibility && @visibility != :public
+          vis = @module_private_defs&.[](st) ? :private : @visibility
+          (k.hidden ||= {})[st.name] = vis if vis && vis != :public
         when Prism::ConstantWriteNode then nil # hoisted above
         when Prism::AliasMethodNode, Prism::CallNode # alias new old / alias_method :new, :old: the same Func under a second name (a yielder: a second inline site)
           if st.is_a?(Prism::CallNode)
@@ -1416,20 +1815,25 @@ module Indus
           else
             new_name = st.new_name.unescaped.to_sym; old_name = st.old_name.unescaped.to_sym
           end
+          if k.native_origin && native_registry&.inline_class?(k.native_origin) &&
+              (native_registry.inline_sealed_helper?(k.native_origin, old_name) || native_registry.inline_sealed_helper?(k.native_origin, new_name))
+            raise Native::Error, "native inline helper alias is unsupported: #{k.name}##{old_name}"
+          end
           if (y = @class_yielders&.[]([k.name, old_name]))
             @yielders[new_name] = y
             @class_yielders[[k.name, new_name]] = y
           elsif (y = @yielders[old_name]) then @yielders[new_name] = y
-          elsif (m = k.methods[old_name])
+          elsif (m = k.find_method(old_name))
             # the alias names the body as it is now; a later `def old` makes old a patchable slot pointing at the new version,
             # so the alias must not go through that slot: a non-patchable copy bound to the current (latest) version
             cur = m.versions&.last || m
-            if cur.patchable || m.patchable || (@redefine_markers&.values&.any? { |(cn, names)| cn == k.name && names.include?(old_name) })
+            owner_name = m.cls ? m.cls.name : k.name
+            if cur.patchable || m.patchable || (@redefine_markers&.values&.any? { |(cn, names)| cn == owner_name && names.include?(old_name) })
               copy = Func.new(:"#{k.name}##{new_name}", cur.params.size); copy.cls = k; copy.rest = cur.rest
               @defs_by_func[copy] = @defs_by_func[cur]; methods << [k, @defs_by_func[cur], copy]
               k.methods[new_name] = copy
             else k.methods[new_name] = m end
-          elsif k.readers[old_name] then k.readers[new_name] = k.readers[old_name]
+          elsif (r = k.find_reader(old_name)) then k.readers[new_name] = r
           else raise "alias #{new_name} #{old_name}: no such method in #{k.name}" end
         when Prism::ClassVariableWriteNode, Prism::InstanceVariableWriteNode, Prism::SingletonClassNode, Prism::ClassNode, Prism::ModuleNode then nil # hoisted above
         else raise "unsupported in class body #{k.name}: #{st.class} (line #{st.location.start_line})"
@@ -1462,10 +1866,13 @@ module Indus
       @shared = (stmts.is_a?(Array) ? shared_locals(stmts) : []) + shared_in
       # Prism's method-local table denotes real Ruby slots, initially nil even
       # when the first assignment is bypassed by an exception or a branch.
+      # When a shared local has a dominating straight-line assignment before any
+      # read, try/ensure, or closure, defer cell_new to that assignment so its
+      # type is not widened with a synthetic nil (e.g. :int -> :int?).
       d&.locals&.each do |name|
         next if @locals.key?(name) || captured&.include?(name)
         value = nil_const
-        @locals[name] = @shared.include?(name) ? emit(:cell_new, [value]) : value
+        @locals[name] = @shared.include?(name) && !definitely_initialized_first?(stmts, name) ? emit(:cell_new, [value]) : value
       end
       captured&.each { |nm| @locals[nm] = emit(:fld_get, [@locals[:self], klass.ivar(:"@#{nm}")]) } # a lambda's captures: the value, or the shared cell
       if klass&.closure && klass.outer # a lambda written inside a method: `self` and @ivars are the enclosing object's
@@ -1522,13 +1929,12 @@ module Indus
             if node.is_a?(Prism::SelfNode)
               next Prism::ConstantReadNode.new(node.send(:source), 0, node.location, 0, owner)
             end
-            changes = {}
-            node.class.instance_method(:initialize).parameters.map(&:last).each do |field|
-              next if %i[source node_id location flags].include?(field) || !node.respond_to?(field)
+            changes = nil
+            Indus.ast_fields(node.class).each do |field|
               value = node.public_send(field)
-              changes[field] = value.is_a?(Array) ? value.map { rewrite.call(_1) } : rewrite.call(value) if value.is_a?(Array) || value.is_a?(Prism::Node)
+              (changes ||= {})[field] = value.is_a?(Array) ? value.map { rewrite.call(_1) } : rewrite.call(value) if value.is_a?(Array) || value.is_a?(Prism::Node)
             end
-            node = node.copy(**changes) unless changes.empty?
+            node = node.copy(**changes) if changes
             if node.is_a?(Prism::CallNode) && !node.receiver && @funcs[:"#{owner}.#{node.name}"]
               receiver = Prism::ConstantReadNode.new(node.send(:source), 0, node.location, 0, owner)
               node.copy(receiver: receiver)
@@ -1842,7 +2248,9 @@ module Indus
 
     def inject_deferred_method_metadata(ast)
       pending = (native_registry&.deferred_methods || []).group_by(&:owner)
+      return ast if pending.empty?
       rewrite = lambda do |node|
+        return node if pending.empty?
         return node.map { rewrite.call(_1) } if node.is_a?(Array)
         return node unless node.is_a?(Prism::Node)
         if (node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)) && (entries = pending.delete(node.constant_path.name))
@@ -1863,14 +2271,13 @@ module Indus
           body = node.body ? node.body.copy(body: additions + node.body.body) : ast.statements.copy(body: additions)
           node = node.copy(body: body)
         end
-        changes = {}
-        node.class.instance_method(:initialize).parameters.map(&:last).each do |field|
-          next if %i[source node_id location flags].include?(field) || !node.respond_to?(field)
+        changes = nil
+        Indus.ast_fields(node.class).each do |field|
           value = node.public_send(field)
           mapped = rewrite.call(value)
-          changes[field] = mapped unless mapped.equal?(value) || mapped == value
+          (changes ||= {})[field] = mapped unless mapped.equal?(value) || mapped == value
         end
-        changes.empty? ? node : node.copy(**changes)
+        changes ? node.copy(**changes) : node
       end
       result = rewrite.call(ast)
       raise "deferred method owner must be a declared namespace: #{pending.keys.join(', ')}" unless pending.empty?
@@ -2022,16 +2429,26 @@ module Indus
           end
           vals = names.map { |name| shared?(name) ? emit(:cell_get, [@locals.fetch(lname(name))]) : @locals.fetch(lname(name)) }
         end
-        emit(:call, [sup, me_val, *vals])
+        emit(:call, [sup, me_val, *vals]).tap { _1.super_call = true }
       when Prism::LambdaNode then lambda_value(n)
       when Prism::ConstantPathNode then expr_const_path(n)
       when Prism::ModuleNode then raise "module in expression position"
       when Prism::LocalVariableOrWriteNode # x ||= v
-        cur = @locals[lname(n.name)]
-        if cur.nil? || cur.ty == :nil then (v = expr(n.value); @locals[lname(n.name)] = v)
-        else cond_assign(cur, false, -> { expr(n.value) }, ->(v) { @locals[lname(n.name)] = v }) end
+        if shared?(n.name)
+          cur = emit(:cell_get, [shared_cell(n.name)])
+          cond_assign(cur, false, -> { expr(n.value) }, ->(v) { write_shared(n.name, v) })
+        else
+          cur = @locals[lname(n.name)]
+          if cur.nil? || cur.ty == :nil then (v = expr(n.value); @locals[lname(n.name)] = v)
+          else cond_assign(cur, false, -> { expr(n.value) }, ->(v) { @locals[lname(n.name)] = v }) end
+        end
       when Prism::LocalVariableAndWriteNode # x &&= v
-        cond_assign(@locals.fetch(lname(n.name)), true, -> { expr(n.value) }, ->(v) { @locals[lname(n.name)] = v })
+        if shared?(n.name)
+          cur = emit(:cell_get, [shared_cell(n.name)])
+          cond_assign(cur, true, -> { expr(n.value) }, ->(v) { write_shared(n.name, v) })
+        else
+          cond_assign(@locals.fetch(lname(n.name)), true, -> { expr(n.value) }, ->(v) { @locals[lname(n.name)] = v })
+        end
       when Prism::IndexOperatorWriteNode # a[i] += v
         return main_self_rmw(n) if n.receiver.is_a?(Prism::SelfNode) && ivar_owner == :main
         recv = expr(n.receiver); k = expr(n.arguments.arguments[0])
@@ -2215,38 +2632,56 @@ module Indus
         vals.last
       when Prism::RetryNode
         raise "retry outside rescue" unless @retry
-        @retry[:sites] << [@cur, @locals.dup]
-        emit(:br, [@retry[:head]])
+        nested_depth = @retry[:try_depth] + (@retry[:has_ensure] ? 1 : 0)
+        unwind_try_stack(nested_depth)
+        unless @cur.term || @cur.name.to_s.start_with?("dead")
+          if @retry[:has_ensure] && @try_stack && (own = @try_stack[@retry[:try_depth]]) && own[:tp]
+            emit(:try_pop, [own[:tp]])
+          end
+          @retry[:sites] << [@cur, @locals.dup]
+          emit(:br, [@retry[:head]])
+        end
         @cur = @f.new_block(:dead); const(0)
       when Prism::BreakNode
         raise "break outside loop" unless @loop
         bv = n.arguments ? expr(jump_value(n.arguments.arguments)) : nil
-        (@loop[:break_values] ||= []) << [@cur, bv] if bv
-        @loop[:breaks] << [@cur, @locals.dup]
-        emit(:br, [@loop[:exit]])
+        unwind_try_stack(@loop[:try_depth] || 0)
+        unless @cur.term || @cur.name.to_s.start_with?("dead")
+          (@loop[:break_values] ||= []) << [@cur, bv] if bv
+          @loop[:breaks] << [@cur, @locals.dup]
+          emit(:br, [@loop[:exit]])
+        end
         @cur = @f.new_block(:dead); const(0)
       when Prism::ReturnNode
         if @f.name == :main && !@ret_exit && native_registry&.roots&.any?
           raise "native root cleanup does not support an early main return"
         end
         v = n.arguments ? expr(jump_value(n.arguments.arguments)) : nil_const # a bare return: nil
-        if @ret_exit # returning from an inlined callee: jump to its exit with the value
-          @ret_exit[:arms] << [@cur, @locals.dup, v]
-          emit(:br, [@ret_exit[:block]])
-        else
-          emit(:ret, [v])
+        unwind_try_stack(@ret_exit ? @ret_exit[:try_depth] : 0)
+        unless @cur.term || @cur.name.to_s.start_with?("dead")
+          if @ret_exit # returning from an inlined callee: jump to its exit with the value
+            @ret_exit[:arms] << [@cur, @locals.dup, v]
+            emit(:br, [@ret_exit[:block]])
+          else
+            emit(:ret, [v])
+          end
         end
         @cur = @f.new_block(:dead); const(0)
       when Prism::StatementsNode then n.body.map { expr(_1) }.last
       when Prism::NextNode
         if @loop.nil? && @klass&.closure && !@ret_exit # next in a proc/lambda body: the closure returns the value (nil when none)
           v = n.arguments ? expr(jump_value(n.arguments.arguments)) : nil_const
-          emit(:ret, [v]); @cur = @f.new_block(:dead); return const(0)
+          unwind_try_stack(0)
+          emit(:ret, [v]) unless @cur.term || @cur.name.to_s.start_with?("dead")
+          @cur = @f.new_block(:dead); return const(0)
         end
         raise "next outside a loop" unless @loop
         if @loop[:next].nil? # a plain while: jump to the header
-          @loop[:nexts] << [@cur, @locals.dup] if @loop[:nexts]
-          emit(:br, [@loop[:head]])
+          unwind_try_stack(@loop[:try_depth] || 0)
+          unless @cur.term || @cur.name.to_s.start_with?("dead")
+            @loop[:nexts] << [@cur, @locals.dup] if @loop[:nexts]
+            emit(:br, [@loop[:head]])
+          end
           @cur = @f.new_block(:dead); return const(0)
         end
         if (mt = @loop[:map_target]) && @locals[mt[0]] # next v in a map body: v is this iteration's element (nil when bare)
@@ -2255,8 +2690,11 @@ module Indus
         elsif (ft = @loop[:fold_target]) && n.arguments # next v in a reduce body: v is the next accumulator
           @locals[ft] = expr(jump_value(n.arguments.arguments))
         end
-        @loop[:nexts] << [@cur, @locals.dup]
-        emit(:br, [@loop[:next]])
+        unwind_try_stack(@loop[:try_depth] || 0)
+        unless @cur.term || @cur.name.to_s.start_with?("dead")
+          @loop[:nexts] << [@cur, @locals.dup]
+          emit(:br, [@loop[:next]])
+        end
         @cur = @f.new_block(:dead); const(0)
       when Prism::YieldNode
         if (bv = @locals[@block_param || :__none]) && !@block # yield in a method holding its block as a value
@@ -2620,6 +3058,15 @@ module Indus
         refusal.load_refusal = message
         return refusal
       end
+      if n.receiver.nil? && n.name == :autoload &&
+          !@funcs[:autoload] && !(@klass && @klass.find_method(:autoload)) && !(@owner && @funcs[:"#{@owner}.autoload"])
+        first = n.arguments&.arguments&.first
+        const_label = first.is_a?(Prism::SymbolNode) || first.is_a?(Prism::StringNode) ? first.unescaped.inspect : "(computed constant)"
+        message = "autoload #{const_label} in #{@f.name}: runtime autoload is not supported yet"
+        refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
+        refusal.load_refusal = message
+        return refusal
+      end
       if n.receiver.is_a?(Prism::LocalVariableReadNode) && (value = @locals[lname(n.receiver.name)]) && value.class_origin
         return call(n.copy(receiver: value.class_origin))
       end
@@ -2629,15 +3076,17 @@ module Indus
       if !n.receiver && n.name.to_s.start_with?("__source_") && !trusted_core
         raise "source value helper requires trusted core factory"
       end
+      top_const_receiver = n.receiver.is_a?(Prism::ConstantReadNode) ||
+        (n.receiver.is_a?(Prism::ConstantPathNode) && (n.receiver.parent.nil? || (n.receiver.parent.is_a?(Prism::ConstantReadNode) && n.receiver.parent.name == :Object)))
       source_metadata_constructor = n.receiver.is_a?(Prism::ConstantReadNode) && n.receiver.name == :IndusSourceValue &&
-        definition && definition.send(:source).equal?(@ast.send(:source)) && definition.location.end_line <= (Lower.prelude_lines || 0)
-      if n.receiver.is_a?(Prism::ConstantReadNode) && (klass = @classes[n.receiver.name])&.allocation_refusal && %i[new allocate].include?(n.name) && !@funcs[:"#{klass.name}.#{n.name}"]
+        n.name == :new && trusted_core
+      if top_const_receiver && (klass = @classes[n.receiver.name])&.allocation_refusal && %i[new allocate].include?(n.name) && !@funcs[:"#{klass.name}.#{n.name}"]
         args.each { expr(_1) }
         refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [klass.allocation_refusal])])
         refusal.load_refusal = klass.allocation_refusal
         return refusal
       end
-      if n.receiver.is_a?(Prism::ConstantReadNode) && (klass = @classes[n.receiver.name])&.internal_allocation && %i[new allocate].include?(n.name) && !source_metadata_constructor
+      if top_const_receiver && (klass = @classes[n.receiver.name])&.internal_allocation && %i[new allocate].include?(n.name) && !source_metadata_constructor
         args.each { expr(_1) }
         return emit(:call, [demand(:__raise_no_method), emit(:sconst, ["undefined method '#{n.name}' for class #{klass.name}"])])
       end
@@ -2975,7 +3424,7 @@ module Indus
       if n.receiver.nil? && n.name.to_s.start_with?("__") && !@funcs[n.name] && !(@klass && @klass.find_method(n.name))
         return (r = emit(:shl, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shl_raw
         return (r = emit(:shr, [expr(args[0]), expr(args[1])]); r.raw_shift = true; r) if n.name == :__shr_raw
-        raise "native calls reject blocks" if %i[__native_call __native_root_allocate __native_root_address __native_word_get __native_word_set __native_callback].include?(n.name) && n.block
+        raise "native calls reject blocks" if %i[__native_call __native_root_allocate __native_root_address __native_word_get __native_word_set __native_callback __native_fatal_refusal].include?(n.name) && n.block
         return intrinsic(n.name, args) # the GC prelude's raw memory access
       end
       if n.name == :-@ && args.empty? # unary minus: 0 - x
@@ -2994,7 +3443,16 @@ module Indus
         name, *rest = args
         recv_v = n.receiver ? expr(n.receiver) : me_val
         if name.is_a?(Prism::SymbolNode) # send(:literal) is a plain call
-          return emit(:mcall, [name.unescaped.to_sym, recv_v, *rest.map { expr(_1) }])
+          sym = name.unescaped.to_sym
+          if (inline_owner = native_registry&.inline_helper_owner(sym))
+            unless native_registry.inline_helper_caller_allowed?(inline_owner, @f, @defs_by_func, @funcs, @classes)
+              raise Native::Error, "sealed inline native helper cannot be invoked from #{@f.name}: #{sym}"
+            end
+            helper = @classes.fetch(inline_owner).find_method(sym)
+            raise Native::Error, "missing sealed inline native helper: #{inline_owner}##{sym}" unless helper
+            return emit(:call, [helper, recv_v, *method_args(helper, rest, recv_v)])
+          end
+          return emit(:mcall, [sym, recv_v, *rest.map { expr(_1) }])
         end
         nv = expr(name)
         nv = emit(:call, [demand(:__str_to_sym), nv]) if name.is_a?(Prism::StringNode) || name.is_a?(Prism::InterpolatedStringNode) || kind_of(name) == :str # a computed name: its symbol (Types converts a str-typed name too)
@@ -3334,9 +3792,12 @@ module Indus
       elsif n.name == :new && n.receiver.is_a?(Prism::ConstantReadNode) && (constructor = @funcs[:"#{n.receiver.name}.new"])
         constructor = demand(constructor.name)
         emit(:call, [constructor, *call_args_raw(constructor, args, 0)])
+      elsif n.name == :allocate && args.empty? && !n.block && (n.receiver.is_a?(Prism::ConstantReadNode) || n.receiver.is_a?(Prism::ConstantPathNode)) &&
+          (ak = @classes[n.receiver.name]) && (native_registry&.arena_class?(ak.native_origin) || native_registry&.inline_class?(ak.native_origin))
+        allocate_instance(ak)
       elsif n.name == :new && (n.receiver.is_a?(Prism::ConstantReadNode) || n.receiver.is_a?(Prism::ConstantPathNode)) && @classes[n.receiver.name]
         k = @classes[n.receiver.name]
-        obj = allocate_instance(k)
+        obj = allocate_instance(k, allow_internal: source_metadata_constructor)
         if (init = k.find_method(:initialize))
           if (fields = @struct_fields&.[](k.name)) && (@struct_kw&.[](k.name) || args.size < fields.size || args.last.is_a?(Prism::KeywordHashNode) && @struct_kw_ok&.[](k.name)) # Struct: keyword_init, or fewer values than members (the rest nil); Data: either
             given = {}
@@ -3359,6 +3820,11 @@ module Indus
         if k.immutable
           refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, ["canonical value ivar reflection/mutation unsupported"])])
           refusal.load_refusal = "canonical value ivar reflection/mutation unsupported"
+          return refusal
+        end
+        if n.name == :instance_variables && @has_module_attrs&.[](k.name)
+          refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, ["instance_variables reflection on module attr unsupported"])])
+          refusal.load_refusal = "instance_variables reflection on module attr unsupported"
           return refusal
         end
         if n.name == :instance_variables && k.reflective # the table's names whose field holds something (nil = unset), claimed spares included
@@ -3669,6 +4135,9 @@ module Indus
         # Shape its defaults against Thread, not the scheduler's unrelated join.
         thread_class = @classes[:Thread] if @classes[:IndusThreadRuntime] && rv.op == :call && rv.args[0].name == :"Thread.current"
         emit(:mcall, [n.name, rv, *object_args(n, args, thread_class, rv)])
+      elsif n.name == :allocate && args.empty? && !n.block && n.receiver.nil? && @owner && (ok = @classes[@owner]) &&
+          (native_registry&.arena_class?(ok.native_origin) || native_registry&.inline_class?(ok.native_origin))
+        allocate_instance(ok)
       elsif n.name == :new && n.receiver.nil? && @owner && (ok = @classes[@owner]) # `new` inside def self.x: this class
         obj = allocate_instance(ok)
         (init = ok.find_method(:initialize)) && emit(:call, [init, obj, *method_args(init, args)])
@@ -3756,11 +4225,14 @@ module Indus
     end
 
     # raw memory / addresses for the collector (lib/indus/rt/gc.rb)
-    def allocate_instance(klass)
+    def allocate_instance(klass, allow_internal: false)
       if klass.allocation_refusal
         refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [klass.allocation_refusal])])
         refusal.load_refusal = klass.allocation_refusal
         return refusal
+      end
+      if klass.internal_allocation && !allow_internal
+        return emit(:call, [demand(:__raise_no_method), emit(:sconst, ["undefined method 'new' for class #{klass.name}"])])
       end
       object = emit(:onew, [klass])
       if klass.native_allocator
@@ -3768,12 +4240,28 @@ module Indus
         raise "missing native allocation method #{klass.native_allocator}" unless allocator && allocator.params.size == 1
         definition = @defs_by_func[allocator]
         arena_owner = klass.native_origin if native_registry&.arena_class?(klass.native_origin)
-        owner = arena_owner || klass.name
+        inline_owner = klass.native_origin if native_registry&.inline_class?(klass.native_origin)
+        owner = arena_owner || inline_owner || klass.name
         unless definition.is_a?(Prism::DefNode) && definition.name == klass.native_allocator && allocator.name == :"#{owner}##{klass.native_allocator}" && !allocator.shadowed
           raise Native::Error, "native allocation method replaced: #{klass.name}"
         end
         if arena_owner && definition.location.slice.strip != native_registry.arena_stage_source(arena_owner).strip
           raise Native::Error, "native arena allocation stage replaced: #{klass.name}"
+        end
+        if inline_owner
+          if definition.location.slice.strip != native_registry.inline_stage_source(inline_owner).strip
+            raise Native::Error, "native inline allocation stage replaced: #{klass.name}"
+          end
+          if @yielders&.key?(:"#{klass.name}.allocate")
+            raise Native::Error, "native inline class allocate override is unsupported: #{klass.name}"
+          end
+          native_registry.inline_helpers(inline_owner).each do |helper_name, expected_source|
+            helper = @classes.fetch(inline_owner).find_method(helper_name)
+            hdef = helper && @defs_by_func[helper]
+            unless hdef.is_a?(Prism::DefNode) && hdef.location.slice.strip == expected_source.strip
+              raise Native::Error, "native inline helper stage replaced: #{inline_owner}##{helper_name}"
+            end
+          end
         end
         emit(:call, [allocator, object])
         object.native_allocated = true
@@ -3961,6 +4449,10 @@ module Indus
         refusal = emit(:call, [demand(:__raise_type_error), emit(:sconst, [message])])
         refusal.load_refusal = message
         refusal
+      when :__native_fatal_refusal
+        raise "native fatal refusal needs an explicit registry" unless native_registry
+        raise "native fatal refusal needs one message argument" unless args.size == 1
+        emit(:call, [demand(:__native_fatal_unavailable), expr(args.first)])
       when :__native_callback
         raise "native callbacks require an explicit registry" unless native_registry
         unless args.size == 1 && args.first.is_a?(Prism::SymbolNode)
@@ -4063,6 +4555,9 @@ module Indus
       when :__dbg then emit(:puts_i, [expr(args[0])])
       when :__mmap then emit(:rawmmap, [expr(args[0])])
       when :__munmap then emit(:rawmunmap, [expr(args[0]), expr(args[1])])
+      when :__gc_native_call
+        raise "reserved GC intrinsic" unless %i[__gc_run __gc_scan].include?(@f.name) && prelude_function?(@f) && args.size == 4
+        emit(:gc_native_call, args.map { expr(_1) })
       when :__method__ # the enclosing method's name as a Symbol (nil at the top level)
         mn = @f && @f.name.to_s !~ /\Amain\z|\A__/ ? @f.name.to_s.split(/[#.]/).last.sub(/@v\d+\z/, "").sub(/\$\d+.*\z/, "") : nil
         return mn ? (c = const(sym_id(mn)); c.ty = :sym; c) : nil_const
@@ -4173,7 +4668,7 @@ module Indus
         one = const(1); one.ty = :bool
         emit(:condbr, [one, bb, xb]) # `loop` runs until a break: the exit edge keeps the block reachable for layout
         @cur = bb
-        outer, @loop = @loop, { exit: xb, breaks: [], head: hb, nexts: [] }
+        outer, @loop = @loop, { exit: xb, breaks: [], head: hb, nexts: [], try_depth: (@try_stack || []).size }
         (blk.body&.body || []).each { expr(_1) }
         bend = @cur
         emit(:br, [hb]) unless @cur.term
@@ -4594,7 +5089,7 @@ module Indus
       @locals = phis.dup
       @cur = hb
       emit(:condbr, [emit(:cmp, [@locals[ivar], to], cond), bb, xb])
-      outer, @loop = @loop, { exit: xb, breaks: [], next: lb, nexts: [] }
+      outer, @loop = @loop, { exit: xb, breaks: [], next: lb, nexts: [], try_depth: (@try_stack || []).size }
       @cur = bb
       each ? each.call(@locals[ivar], params, pfx) : (@locals[:"#{pfx}#{params[0]}"] = @locals[ivar] if params[0])
       @blk_pfx = (@blk_pfx || []) << pfx
@@ -4847,13 +5342,35 @@ module Indus
       (ps&.optionals || []).each_with_index { |o, k| callee_locals[:"#{pfx}#{o.name}"] = args[nreq + k] ? expr(args[nreq + k]) : nil } # a missing optional: its default, lowered in the callee's scope below
       if ps&.rest.is_a?(Prism::RestParameterNode) # *rest: the extra arguments as an array
         extra = args[(nreq + (ps.optionals || []).size)..] || []
-        callee_locals[:"#{pfx}#{ps.rest.name || :__rest}"] = pack_values(extra.map { expr(_1) })
+        callee_locals[:"#{pfx}#{ps.rest.name || :__rest}"] = if extra.any? { _1.is_a?(Prism::SplatNode) }
+          chunks = []
+          plain = []
+          extra.each do |arg|
+            if arg.is_a?(Prism::SplatNode)
+              unless plain.empty?
+                chunks << pack_values(plain)
+                plain = []
+              end
+              chunks << (arg.expression ? expr(arg.expression) : @locals.fetch(lname(:__rest)) { raise "anonymous * outside a method taking *" })
+            else
+              plain << expr(arg)
+            end
+          end
+          chunks << pack_values(plain) unless plain.empty?
+          if chunks.size == 1
+            emit(:call, [demand(:__arr_dup), chunks[0]])
+          else
+            chunks.drop(1).reduce(chunks[0]) { |acc, part| emit(:call, [demand(:__arr_plus), acc, part]) }
+          end
+        else
+          pack_values(extra.map { expr(_1) })
+        end
       end
       saved = [@block, @klass, @inl, @ret_exit]
       @block = body == :none ? :none : [params, body]
       @inl = pfx; @klass = klass || @klass
       exit = @f.new_block(:inlret); exit.cold = false
-      @ret_exit = { block: exit, arms: [] }
+      @ret_exit = { block: exit, arms: [], try_depth: (@try_stack || []).size }
       @locals.merge!(callee_locals)
       last = nil
       (d.body&.body || []).each { last = inl_expr(_1) }
@@ -5447,7 +5964,7 @@ module Indus
 
     # lower another function in the middle of this one: every piece of per-function state
     # goes back as it was
-    NESTED_STATE = %i[@f @locals @cur @klass @ct @owner @loop @blk_pfx @shared @retry @ret_exit @block_param @kinds @hash_defaults @lambdas @name_pfx @default_self @in_safe_nav @in_safe_nav_node].freeze
+    NESTED_STATE = %i[@f @locals @cur @klass @ct @owner @loop @blk_pfx @shared @retry @try_stack @ret_exit @block_param @kinds @hash_defaults @lambdas @name_pfx @default_self @in_safe_nav @in_safe_nav_node].freeze
     def nested
       saved = NESTED_STATE.map { instance_variable_get(_1) }
       NESTED_STATE.each { instance_variable_set(_1, nil) } # the other function starts clean (lower_body sets what it needs)
@@ -5456,10 +5973,55 @@ module Indus
       NESTED_STATE.zip(saved) { |k, v| instance_variable_set(k, v) }
     end
 
+    def unwind_try_stack(min_depth)
+      return unless @try_stack && @try_stack.size > min_depth
+      saved = @try_stack.dup
+      while @try_stack.size > min_depth
+        frame = @try_stack.pop
+        emit(:try_pop, [frame[:tp]]) if frame[:tp]
+        frame[:ensure_body].each { expr(_1) }
+        break if @cur.term || @cur.name.to_s.start_with?("dead")
+      end
+    ensure
+      @try_stack = saved
+    end
+
+    def shared_cell(name)
+      key = lname(name)
+      cell = @locals[key]
+      return cell if cell && cell.op != :const
+      @locals[key] = emit(:cell_new, [cell || nil_const])
+    end
+
     def write_shared(name, v)
       key = lname(name)
       if (cell = @locals[key]) && cell.op != :const then emit(:cell_set, [cell, v]); v
       else @locals[key] = emit(:cell_new, [v]); v end
+    end
+
+    def definitely_initialized_first?(stmts, name)
+      return false unless stmts.is_a?(Array)
+      unsafe = lambda do |node|
+        next false unless node.is_a?(Prism::Node)
+        next true if node.is_a?(Prism::BeginNode) || node.is_a?(Prism::RescueModifierNode) ||
+          node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
+        if (node.is_a?(Prism::LocalVariableReadNode) ||
+            node.is_a?(Prism::LocalVariableWriteNode) ||
+            node.is_a?(Prism::LocalVariableOperatorWriteNode) ||
+            node.is_a?(Prism::LocalVariableOrWriteNode) ||
+            node.is_a?(Prism::LocalVariableAndWriteNode) ||
+            node.is_a?(Prism::LocalVariableTargetNode)) && node.name == name
+          next true
+        end
+        node.compact_child_nodes.any? { unsafe.call(_1) }
+      end
+      stmts.each do |st|
+        if st.is_a?(Prism::LocalVariableWriteNode) && st.name == name
+          return !unsafe.call(st.value)
+        end
+        return false if unsafe.call(st)
+      end
+      false
     end
 
     def shared_locals(stmts)
@@ -5471,9 +6033,14 @@ module Indus
         assigned_in = assigned_locals_plain(body) + grown_locals_plain(body) # `out << x` / out.push(x) inside: the handle may move, so the outer sees it through a cell
         free.each { |nm| shared << nm if assigned_in.include?(nm) || all_assigned.count(nm) > 1 }
       end
-      # a local assigned inside a rescued body is read by the handler as it was at the raise:
-      # a cell, not a value, since the raise can come from anywhere in the body
-      rescued_bodies(stmts).each { |body| shared.concat(assigned_locals_plain(body).select { all_assigned.count(_1) > 0 }) }
+      # a local assigned or grown inside a protected body needs a cell only if read
+      # outside that exact protected body (rescue, ensure, enclosing handler, or after begin)
+      rescued_bodies(stmts).each do |body|
+        written = (assigned_locals_plain(body) + grown_locals_plain(body)).uniq
+        next if written.empty?
+        outside_reads = read_locals_outside(stmts, body)
+        shared.concat((written & outside_reads).select { all_assigned.count(_1) > 0 })
+      end
       # a local that aliases another local (x = y, or x = c ? y : z) and is then grown in place: both names
       # must see the growth, which the value representation cannot give. Refuse rather than diverge (notes/31).
       check_alias_growth(stmts) unless @f.name.to_s.start_with?("__") # the prelude knows its own aliases
@@ -5578,7 +6145,14 @@ module Indus
       case node
       when Array then node.each { rescued_bodies(_1, out) }
       when Prism::BeginNode
-        out << node.statements if node.rescue_clause && node.statements
+        out << node.statements if (node.rescue_clause || node.ensure_clause) && node.statements
+        if node.ensure_clause && node.rescue_clause
+          r = node.rescue_clause
+          while r
+            out << r.statements if r.statements
+            r = r.subsequent
+          end
+        end
         node.compact_child_nodes.each { rescued_bodies(_1, out) }
       when Prism::Node then node.compact_child_nodes.each { rescued_bodies(_1, out) }
       end
@@ -5655,8 +6229,29 @@ module Indus
     def assigned_locals_plain(node, out = [])
       return (node.each { assigned_locals_plain(_1, out) }; out) if node.is_a?(Array)
       return out unless node.is_a?(Prism::Node)
-      out << node.name if node.is_a?(Prism::LocalVariableWriteNode) || node.is_a?(Prism::LocalVariableOperatorWriteNode) || node.is_a?(Prism::LocalVariableOrWriteNode)
+      if node.is_a?(Prism::LocalVariableWriteNode) ||
+         node.is_a?(Prism::LocalVariableOperatorWriteNode) ||
+         node.is_a?(Prism::LocalVariableOrWriteNode) ||
+         node.is_a?(Prism::LocalVariableAndWriteNode) ||
+         node.is_a?(Prism::LocalVariableTargetNode)
+        out << node.name
+      end
       node.compact_child_nodes.each { assigned_locals_plain(_1, out) }
+      out
+    end
+
+    def read_locals_outside(node, excluded, out = [])
+      return out if node.equal?(excluded)
+      return (node.each { read_locals_outside(_1, excluded, out) }; out) if node.is_a?(Array)
+      return out unless node.is_a?(Prism::Node)
+      return out if node.is_a?(Prism::DefNode) || node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+      if node.is_a?(Prism::LocalVariableReadNode) ||
+         node.is_a?(Prism::LocalVariableOperatorWriteNode) ||
+         node.is_a?(Prism::LocalVariableOrWriteNode) ||
+         node.is_a?(Prism::LocalVariableAndWriteNode)
+        out << node.name
+      end
+      node.compact_child_nodes.each { read_locals_outside(_1, excluded, out) }
       out
     end
 
@@ -5955,7 +6550,7 @@ module Indus
       @locals = phis.dup
       @cur = hb
       negate ? cond_branch(n.predicate, xb, bb) : cond_branch(n.predicate, bb, xb)
-      outer, @loop = @loop, { exit: xb, breaks: [], head: hb, nexts: [] }
+      outer, @loop = @loop, { exit: xb, breaks: [], head: hb, nexts: [], try_depth: (@try_stack || []).size }
       @cur = bb
       bfacts = facts(n.predicate, !negate); head_locals = @locals.dup; narrow(bfacts) # the body runs only when the condition held
       (n.statements&.body || []).each { expr(_1) }

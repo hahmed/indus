@@ -11,6 +11,7 @@
 #          kind 3 OBJ  size nfields [field_off, tid]...     (base 8 if tagged)
 #          kind 4 POLY npairs [class_id, tid]...            tag in word 0 -> class
 #          kind 5 DYN  str arr hash floatbox npairs [class_id, tid]...  by the value's low-bit tag
+#          kind 6 NATIVE_OBJ size nfields root_off word_off mark_lo mark_hi [field_off, tid]...
 #   FRAMES one entry per function: [code_start, code_end, nslots, slot_off, tid...]
 #          (code offsets relative to the text base; slots relative to that frame's sp)
 #
@@ -35,7 +36,7 @@ module Indus
     # to a function that cannot needs no safepoint. Patchable methods may be
     # replaced by anything at run time, so they always count.
     def self.mark_allocators(funcs)
-      funcs.each { |f| f.allocates = f.patchable || f.all.any? { |i| DIRECT_ALLOC.include?(i.op) || %i[context_switch context_switch_value].include?(i.op) } }
+      funcs.each { |f| f.allocates = f.patchable || f.all.any? { |i| DIRECT_ALLOC.include?(i.op) || %i[gc_now context_switch context_switch_value].include?(i.op) } }
       loop do
         changed = false
         funcs.each do |f|
@@ -65,7 +66,7 @@ module Indus
 
     class Table
       attr_reader :types
-      def initialize(classes) = (@classes, @types, @ids = classes, [], {})
+      def initialize(classes, native: nil, asm: nil) = (@classes, @native, @asm, @types, @ids = classes, native, asm, [], {})
 
       # type -> descriptor id (interned; recursive types resolve through a placeholder)
       def tid(t)
@@ -90,7 +91,14 @@ module Indus
               ft = Types.ivar_type(t, ix)
               [k.base + ix * 8, tid(ft)] if GC.pointer?(ft)
             end
-            [3, k.size, fields.size, *fields.flatten]
+            if (contract = @native&.arena_gc_contract(k.native_origin))
+              root_off = @asm.global(contract.fetch(:root).slot)
+              word_off = k.base + k.native_words.fetch(contract.fetch(:word)) * 8
+              mark_addr = contract.fetch(:mark).address
+              [6, k.size, fields.size, root_off, word_off, mark_addr & 0xFFFFFFFF, (mark_addr >> 32) & 0xFFFFFFFF, *fields.flatten]
+            else
+              [3, k.size, fields.size, *fields.flatten]
+            end
           else raise "gc: no descriptor for #{t.inspect}"
           end
         id

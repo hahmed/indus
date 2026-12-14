@@ -1,0 +1,216 @@
+{
+  "immutable_source_pins": {
+    "ossl_hmac.c": {
+      "path": "ossl_hmac.c",
+      "sha256": "7e041dd1a3a82fec662b05269df61ad3d8bb8cd7509ee67b48e3bbf53a2f52dc",
+      "bytes": 7819
+    },
+    "hmac.rb": {
+      "path": "lib/openssl/hmac.rb",
+      "sha256": "c83bf325f9dc446ea0d24daa6bd43ed5150a928b4527c7d112d5173a9b88209c",
+      "bytes": 2556
+    },
+    "ossl_digest.c": {
+      "path": "reference/ossl_digest.c",
+      "sha256": "864f866d002ae9db188dd79b68fd5f056217f1413ae093b8c16005b84e271489",
+      "bytes": 13241
+    },
+    "ossl.c": {
+      "path": "reference/ossl.c",
+      "sha256": "b5f8221411cedc8ee0a3518ddd2c8f7406a0f07a9550bacacb91acb52fe6b306",
+      "bytes": 34711
+    },
+    "ossl.h": {
+      "path": "reference/ossl.h",
+      "sha256": "d495edb258e9341d85ef302d6e05bb5cbb99e1fae4d404810be71d2a077fb5db",
+      "bytes": 5275
+    }
+  },
+  "helper_and_header_spans": {
+    "ossl_hmac.c": {
+      "ossl_hmac_type": {
+        "lines": [
+          41,
+          47
+        ],
+        "sha256": "b26b4591e3bb3d924d754bf045bc862e7c4c6e62b0940e8c77f4a583d4c940ce"
+      },
+      "ossl_hmac_free": {
+        "lines": [
+          36,
+          39
+        ],
+        "sha256": "bfab0aa59117535c8ba64ae3925d5139c056bdb5be90e4773dc251129575ae1e"
+      },
+      "ossl_hmac_alloc": {
+        "lines": [
+          50,
+          62
+        ],
+        "sha256": "45090692abf05ae18145db2b8fe86c5299447ead3e2f4fbdab32a8668e45cf44"
+      },
+      "ossl_hmac_initialize": {
+        "lines": [
+          94,
+          118
+        ],
+        "sha256": "9e79171bcc724f9b6341ab6cc71f6fd0b0b47a61f0e5c3ee425bdde1c211291b"
+      },
+      "ossl_hmac_copy": {
+        "lines": [
+          122,
+          134
+        ],
+        "sha256": "7d749278baa00703a5baff467b0335fee9a908bd019579c8f586f396f9a936c6"
+      },
+      "ossl_hmac_update": {
+        "lines": [
+          155,
+          165
+        ],
+        "sha256": "6f2a36cd0047a1bc76e6e34ac2abf0e1d55b22a2954c83cc38b12db02a16b84e"
+      },
+      "ossl_hmac_digest": {
+        "lines": [
+          180,
+          194
+        ],
+        "sha256": "498aa899bcaf5c5d7adaaff2463964d4c5d2de8840fbd8a3009e2d3a9a8ed2da"
+      },
+      "ossl_hmac_hexdigest": {
+        "lines": [
+          204,
+          218
+        ],
+        "sha256": "1312d901e00f4067ee2d9a5880a8474848b6740849e6feb845cae2afa4b36125"
+      },
+      "ossl_hmac_reset": {
+        "lines": [
+          240,
+          251
+        ],
+        "sha256": "206a807c95ec176a3a21eb2717b1a12efb0cae5cc792729b6a33a9f997b9f7bf"
+      },
+      "Init_ossl_hmac": {
+        "lines": [
+          257,
+          304
+        ],
+        "sha256": "4bed6cacfda859c27bbf8631b88873fd33c4bdaab8a45e0f5cf4f9129c6f7ebf"
+      }
+    },
+    "ossl_digest.c": {
+      "ossl_evp_md_holder_type": {
+        "lines": [
+          51,
+          57
+        ],
+        "sha256": "85d48e1d29df8149ff54253df483d733ba53464e98a524157b3d41b47d4ad4ab"
+      },
+      "ossl_evp_md_fetch": {
+        "lines": [
+          64,
+          99
+        ],
+        "sha256": "0213340650f20f69e5ff37ccea3dd90c09422d2cdb78a85be11d7ac8f8894307"
+      }
+    },
+    "ossl.c": {
+      "ossl_bin2hex": {
+        "lines": [
+          125,
+          137
+        ],
+        "sha256": "2715295377e4f2b0f35faac93f3f42b67b2d1d2069ef2416b22964e318ba3846"
+      },
+      "ossl_raise": {
+        "lines": [
+          293,
+          308
+        ],
+        "sha256": "1294904b90572879e5e0a166335686782037a7cb877ee23c13afac85cceb15b2"
+      }
+    },
+    "ossl.h": {
+      "OSSL_USE_PROVIDER_define": {
+        "lines": [
+          73,
+          99
+        ],
+        "sha256": "1cf7619704a915c39a11ea00beaeb7471018a15463f810bfbafe258c51b7c568"
+      },
+      "ossl_bin2hex_decl": {
+        "lines": [
+          134,
+          134
+        ],
+        "sha256": "3005923279a4982f66aef1754d4bf0e94266457cdfc8d737ea0cc99b71b6a69b"
+      },
+      "ossl_raise_decl": {
+        "lines": [
+          159,
+          159
+        ],
+        "sha256": "79248abd5bc52fc5aa9138f132013bc6bd7a648eb5e473108512cc1e221f8592"
+      },
+      "ossl_make_error_decl": {
+        "lines": [
+          161,
+          161
+        ],
+        "sha256": "a94bda860eeb8995eaf2dfc1f2069710ba6ebfb5c3bef4150c011d3f1f60266b"
+      }
+    },
+    "hmac.rb": {
+      "full_file": {
+        "lines": [
+          1,
+          78
+        ],
+        "sha256": "c83bf325f9dc446ea0d24daa6bd43ed5150a928b4527c7d112d5173a9b88209c"
+      }
+    }
+  },
+  "target_macros": {
+    "OSSL_USE_PROVIDER": "ossl.h:73 (enables ossl_evp_md_holder_type + EVP_MD_fetch / EVP_MD_up_ref in ossl_digest.c)",
+    "HAVE_ERR_GET_ERROR_ALL": "ossl.c:315 (OpenSSL 3 error queue extraction in ossl_make_error)",
+    "EVP_MAX_MD_SIZE": "OpenSSL <openssl/evp.h> max digest buffer size used in ossl_hmac_digest / ossl_hmac_hexdigest",
+    "EVP_PKEY_HMAC": "OpenSSL <openssl/evp.h> raw HMAC key type in ossl_hmac_initialize",
+    "RUBY_TYPED_FREE_IMMEDIATELY": "Ruby TypedData flag on ossl_hmac_type and ossl_evp_md_holder_type",
+    "RUBY_TYPED_WB_PROTECTED": "Ruby TypedData flag on ossl_hmac_type and ossl_evp_md_holder_type",
+    "PRIsVALUE": "Ruby printf format specifier in ossl_evp_md_fetch error message",
+    "Qnil": "Ruby nil sentinel assigned to *holder at start of ossl_evp_md_fetch"
+  },
+  "error_transport_requirement": {
+    "entry": "ossl_raise(exc, fmt, ...)",
+    "mechanism": "Protected C-side setjmp/longjmp entirely within C shim; capture exc class + formatted message, return error status to Indus, raise in Indus. Never unwind Indus frames through C."
+  },
+  "md_holder_lifecycle_account": {
+    "ivar": "rb_ivar_set(self, id_md_holder, md_holder)",
+    "source_observable_invariant": "md_holder is Qnil iff !rb_obj_is_kind_of(digest, cDigest) and EVP_get_digestbyname/byobj succeeds. Any non-nil md_holder (OpenSSL::Digest or EVP_MD_fetch) MUST be refused until secondary ossl_evp_md_holder_type native ownership is implemented; no blind nil-ivar-no-op shortcut.",
+    "c_struct_dmark": 0
+  },
+  "admitted_ruby_ossl_apis_count": 19,
+  "admitted_ruby_ossl_apis": {
+    "GetHMAC": "typed_data_lifecycle",
+    "NewHMAC": "typed_data_lifecycle",
+    "RSTRING_LEN": "borrowed_string_view",
+    "RSTRING_LENINT": "borrowed_string_view",
+    "RSTRING_PTR": "borrowed_string_view_or_mutable_result_ptr",
+    "RTYPEDDATA_DATA": "typed_data_lifecycle",
+    "StringValue": "borrowed_string_view",
+    "ossl_bin2hex": "pure_c_helper",
+    "ossl_evp_md_fetch": "evp_md_fetch_helper",
+    "ossl_raise": "error_transport",
+    "rb_check_frozen": "frozen_check",
+    "rb_define_alias": "init_registration",
+    "rb_define_alloc_func": "init_registration",
+    "rb_define_class_under": "init_registration",
+    "rb_define_method": "init_registration",
+    "rb_intern_const": "init_intern_cache",
+    "rb_ivar_set": "ivar_holder_ref",
+    "rb_str_new": "c_owned_mutable_result_buffer",
+    "rb_str_set_len": "c_owned_mutable_result_buffer"
+  },
+  "provenance": "Reviewed supplied source-only inventory; local paths normalized to vendor/. 15 host controls are NOT native execution or faithful-API proof."
+}

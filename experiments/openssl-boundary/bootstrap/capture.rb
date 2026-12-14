@@ -78,10 +78,14 @@ raise 'unsupported io-wait reference' unless wait_version == '0.4.0'
 raise 'io-wait declaration effects changed' unless before_wait == io_declarations.call
 raise 'io-wait require identity changed' unless wait_requires == [true, false, false, false]
 profile = {
+  profile_version: 2,
   ruby: RUBY_VERSION, platform: RUBY_PLATFORM,
   openssl_gem: Gem.loaded_specs.fetch('openssl').version.to_s,
   openssl: OpenSSL::OPENSSL_VERSION, digest: digest, openssl_entries: openssl,
-  socket: socket, string_methods: String.public_instance_methods | String.protected_instance_methods,
+  socket: socket,
+  string_methods: String.public_instance_methods | String.protected_instance_methods,
+  io_methods: IO.public_instance_methods | IO.protected_instance_methods,
+  io_own_methods: IO.public_instance_methods(false) | IO.protected_instance_methods(false),
   io_wait: { gem: wait_version, declarations_unchanged: true, requires: wait_requires },
 }
 require "json"

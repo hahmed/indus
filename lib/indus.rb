@@ -25,7 +25,7 @@ gem "prism", "= 1.8.2" rescue nil
 require "prism"
 require "fiddle"
 require_relative "indus/native"
-%w[ir regex pretype lower types ranges passes peephole escape gc magic rt/blob asm context regalloc codegen metal macho elf].each { require_relative "indus/#{_1}" }
+%w[ir regex loader pretype lower types ranges passes peephole escape gc magic rt/blob asm context regalloc codegen metal macho elf].each { require_relative "indus/#{_1}" }
 
 module Indus
   # everything a compiled program knows about itself: enough for the
@@ -195,8 +195,10 @@ module Indus
     native&.seal
     check_native_require_globals(src) if native
     seen = {}
-    src = expand_requires(src, file ? File.dirname(File.expand_path(file)) : Dir.pwd, seen, file: file || "main.rb", native: native)
+    dir = file ? File.dirname(File.expand_path(file)) : Dir.pwd
+    src = expand_requires(src, dir, seen, file: file || "main.rb", native: native)
     src = expand_closed_requires(src, seen, native) if native
+    src = Loader.expand_autoloads(src, Dir.pwd, seen, native: native)
     user_src = src
     src = PRELUDE_CORE + "\n" + src          # Float#to_s and friends, in Ruby
     src = PRELUDE_GC + "\n" + src if GC.enabled? # the collector rides along as Ruby
@@ -226,7 +228,7 @@ module Indus
     $stderr.puts funcs.map(&:dump) if ENV["DUMP"]
     asm = Asm.new
     asm.instance_variable_set(:@native_registry, native)
-    asm.gc_table = GC::Table.new(lower.classes)
+    asm.gc_table = GC::Table.new(lower.classes, native: native, asm: asm)
     asm.write_addr = Metal::LIBC["write"].to_i unless standalone
     (asm.mmap_addr = Metal::LIBC["mmap"].to_i; asm.munmap_addr = Metal::LIBC["munmap"].to_i) unless standalone
     asm.libm = %i[sin cos pow cbrt hypot log2 log10 log exp atan2 atan tan asin acos clock_gettime open creat read write close unlink exit mprotect].to_h { [_1, Metal::LIBC[_1.to_s].to_i] } unless standalone

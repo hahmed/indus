@@ -342,6 +342,15 @@ module Indus
         when :wsub then @asm.sub(d, reg(i.args[0]), reg(i.args[1], 9))
         when :rawmmap then @asm.mov(0, reg(i.args[0], 0)); @asm.bl(:rt_mmap); @asm.mov(d, 0)
         when :rawmunmap then @asm.mov(0, reg(i.args[0], 0)); @asm.mov(1, reg(i.args[1], 1)); @asm.bl(:rt_munmap); @asm.mov(d, 0)
+        when :gc_native_call
+          fn, a0, a1, a2 = i.args
+          @asm.mov(16, reg(fn, 16))
+          @asm.mov(9, reg(a0, 9))
+          @asm.mov(10, reg(a1, 10))
+          @asm.mov(11, reg(a2, 11))
+          @asm.mov(0, 9); @asm.mov(1, 10); @asm.mov(2, 11)
+          @asm.blr(16)
+          @asm.mov_imm(d, 0)
         when :adrlbl
           target = i.args[0]
           if target.is_a?(Func)

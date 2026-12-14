@@ -1,4 +1,16 @@
 module Indus
+  NON_CHILD_AST_FIELDS = {
+    source: true, node_id: true, location: true, flags: true,
+    name: true, depth: true, unescaped: true, binary_operator: true,
+  }.freeze
+  AST_FIELDS = Hash.new do |cache, klass|
+    cache[klass] = klass.instance_method(:initialize).parameters.map(&:last).select do |field|
+      !NON_CHILD_AST_FIELDS[field] && !field.to_s.end_with?("_loc") && klass.method_defined?(field)
+    end.freeze
+  end
+
+  def self.ast_fields(klass) = AST_FIELDS[klass]
+
   # Canonical names are registry identities. Lexical scopes remain a separate
   # stack: opening A::B does not implicitly open A for unqualified lookup.
   class Namespaces
@@ -320,14 +332,13 @@ module Indus
           return read(node, target || name)
         end
       end
-      changes = {}
-      node.class.instance_method(:initialize).parameters.map(&:last).each do |field|
-        next if %i[source node_id location flags].include?(field) || !node.respond_to?(field)
+      changes = nil
+      Indus.ast_fields(node.class).each do |field|
         value = node.public_send(field)
         mapped = visit(value, scopes)
-        changes[field] = mapped unless mapped.equal?(value) || mapped == value
+        (changes ||= {})[field] = mapped unless mapped.equal?(value) || mapped == value
       end
-      changes.empty? ? node : node.copy(**changes)
+      changes ? node.copy(**changes) : node
     end
   end
 end

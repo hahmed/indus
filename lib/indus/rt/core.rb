@@ -927,7 +927,7 @@ class Time < Object
 end
 
 class Exception
-  attr_reader :message
+  def message = @message
   def initialize(message = "unhandled exception")
     @message = message
   end
@@ -1519,12 +1519,19 @@ def __str_replace_bytes(s, rebuilt)
   s
 end
 
-# v[i] on a tagged value with an integer index: a string's character, an array's element
+# v[i] on a tagged value with an integer index: a bit, a string's/symbol's character, an array's element, or a hash key
 def __dyn_idx(v, i)
   t = __tag(v)
+  if (t & 1) == 1
+    n = __unbox_int(v)
+    return __box_int(0) if i < 0
+    return __box_int(n < 0 ? 1 : 0) if i >= 64
+    return __box_int((n >> i) & 1)
+  end
   return __box_str(__unbox_str(v)[i]) if t == 2
   return __unbox_arr(v)[i] if t == 4
   return __unbox_hash(v)[__box_int(i)] if t == 6
+  return __box_str(__sym_name(__unbox_sym(v))[i]) if t == 12
   __trap
   v
 end

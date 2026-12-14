@@ -4,8 +4,8 @@ require_relative "native_component_adapter"
 module OpenSSLHMACComponent
   SOURCE_PIN = "7e041dd1a3a82fec662b05269df61ad3d8bb8cd7509ee67b48e3bbf53a2f52dc"
   WRAPPER_PIN = "c83bf325f9dc446ea0d24daa6bd43ed5150a928b4527c7d112d5173a9b88209c"
-  COMPONENT_PIN = "90e51a47c64af30199b7939f3f38de0580b414c64b823543505eb41b04ecf350"
-  ABI_PIN = "cef58d5845186c5ecc6d7e51b63f432c944f0bd20848b868520a80bc8405fcba"
+  COMPONENT_PIN = "c73124e1e51158c3459a5aa47a3dd856b31bf4d17ccc4dc2d7dede8667c9b9f0"
+  ABI_PIN = "adc0489ac65c1724a74fdb4e1b2fcdf0b42a2975a839cf82aa4be2b47afa7581"
   PROVIDER_ADAPTER_PIN = "5648779797f556e9b3acf6087dcb22393d3d85e64dfc7e3a2855f1c91d7890b0"
 
   def self.install(registry, prepared, profile, crypto_path, ssl_path)
@@ -37,6 +37,10 @@ module OpenSSLHMACComponent
     bindings = {
       open: ["hc_open", [], :pointer], close: ["hc_close", [:pointer], :void],
       allocate: ["hc_arena_alloc", [:pointer], :pointer],
+      mark: ["hc_gc_mark", [:pointer, :pointer, :size_t], :void],
+      sweep: ["hc_gc_sweep", [:pointer, :size_t], :void],
+      pressure: ["hc_needs_gc", [:pointer], :size_t],
+      clear_scratch: ["hc_clear_scratch", [:pointer], :void],
       invoke: ["hc_arena_invoke", [:pointer, :size_t, :pointer, :pointer, :size_t, :pointer, :size_t, :pointer], :pointer],
       status: ["hc_status", [:pointer], :size_t], error: ["hc_error", [:pointer], :pointer],
       error_class: ["hc_error_class", [:pointer], :pointer], error_has_errors: ["hc_error_has_errors", [:pointer], :size_t],
@@ -56,7 +60,8 @@ module OpenSSLHMACComponent
     end
     registry.root(:hmac_component, allocate: api.fetch(:open), release: api.fetch(:close))
     registry.words(:"OpenSSL::HMAC", :hmac_state)
-    registry.arena_class(:"OpenSSL::HMAC", root: :hmac_component, allocate: api.fetch(:allocate), word: :hmac_state, check: :__native_component_check)
+    registry.arena_class(:"OpenSSL::HMAC", root: :hmac_component, allocate: api.fetch(:allocate), word: :hmac_state,
+      check: :__native_component_check, mark: api.fetch(:mark), sweep: api.fetch(:sweep), pressure: api.fetch(:pressure))
     inventory = JSON.parse(File.read(File.join(prepared, "init-inventory.json"))).fetch("methods")
     entry = profile.fetch("openssl_entries").find { _1.fetch("name") == "OpenSSL::HMAC" }
     methods = inventory.map do |record|
@@ -65,10 +70,11 @@ module OpenSSLHMACComponent
       description = visibility && entry.fetch(visibility).fetch(name)
       raise "HMAC Init/VM method inventory mismatch" unless record.fetch("owner") == "OpenSSL::HMAC" && description && description.fetch("native") && description.fetch("arity") == record.fetch("arity")
       # Explicit native parameter/result schema; no match on application call spellings.
-      result = name == "initialize_copy" ? :unsupported : %w[digest hexdigest inspect to_s].include?(name) ? :bytes : :self
+      result = name == "initialize_copy" ? :copy : %w[digest hexdigest inspect to_s].include?(name) ? :bytes : :self
       NativeComponentAdapter::Method.new(name: name.to_sym, slot: record.fetch("slot"), arity: record.fetch("arity"), visibility: visibility.to_sym, result: result)
     end
     body = NativeComponentAdapter.source(root: :hmac_component, word: :hmac_state, api: api, methods: methods,
+      owner_class: :"OpenSSL::HMAC",
       error_classes: %w[OpenSSL::HMACError OpenSSL::Digest::DigestError OpenSSL::OpenSSLError RuntimeError ArgumentError TypeError FrozenError])
     { body: body, names: methods.map { _1.name.to_s }, handles: handles, provider: provider }
   end

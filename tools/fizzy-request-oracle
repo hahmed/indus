@@ -1,0 +1,445 @@
+#!/usr/bin/env ruby
+# Establish the CRuby response and SQLite3 database-effects oracle for an
+# unchanged Fizzy checkout without mutating its working tree or databases.
+#
+# Usage: tools/fizzy-request-oracle APP [--json] [--sql]
+require "json"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+
+def usage!
+  abort "usage: tools/fizzy-request-oracle APP [--json] [--sql]"
+end
+
+args = ARGV.dup
+json_output = !args.delete("--json").nil?
+include_sql = !args.delete("--sql").nil?
+app_arg = args.shift
+usage! unless app_arg && args.empty?
+
+abort "not a directory: #{app_arg}" unless File.directory?(app_arg)
+app = File.realpath(app_arg)
+%w[config/application.rb db/schema_sqlite.rb Gemfile.lock].each do |rel|
+  abort "not a Fizzy SQLite checkout (missing #{rel}): #{app}" unless File.file?(File.join(app, rel))
+end
+
+def snapshot_app_state(app)
+  snap = {}
+  %w[storage log tmp].each do |rel|
+    dir = File.join(app, rel)
+    next unless File.directory?(dir)
+
+    Dir.glob(File.join(dir, "**/*"), File::FNM_DOTMATCH).each do |path|
+      base = File.basename(path)
+      next if base == "." || base == ".."
+      next unless File.file?(path)
+
+      st = File.lstat(path)
+      snap[path] = [st.size, st.mtime.tv_sec, st.mtime.tv_nsec]
+    end
+  end
+  snap
+end
+
+def git_head(app)
+  out, status = Open3.capture2("git", "-C", app, "rev-parse", "HEAD")
+  status.success? ? out.strip : nil
+rescue Errno::ENOENT
+  nil
+end
+
+def build_driver_source(app:, scratch:, db_yml:, log_file:, include_sql:)
+  <<~RUBY
+    require "json"
+    require "stringio"
+    require "time"
+    require "rack"
+
+    APP_ROOT = #{app.dump}
+    SCRATCH_ROOT = #{File.realpath(scratch).dump}
+    SCRATCH_DB_YML = #{File.realpath(db_yml).dump}
+    SCRATCH_LOG = #{log_file.dump}
+    INCLUDE_SQL = #{include_sql}
+
+    def assert_oracle(condition, message)
+      raise "oracle assertion failed: \#{message}" unless condition
+    end
+
+    def assert_scratch_db_path!(label, adapter, raw_db)
+      assert_oracle(adapter.to_s == "sqlite3", "\#{label}: expected sqlite3 adapter, got \#{adapter.inspect}")
+      expanded = File.expand_path(raw_db.to_s, APP_ROOT)
+      parent = File.dirname(expanded)
+      canonical = File.directory?(parent) ? File.join(File.realpath(parent), File.basename(expanded)) : expanded
+      prefix = SCRATCH_ROOT + File::SEPARATOR
+      assert_oracle(
+        canonical.start_with?(prefix),
+        "\#{label}: refusing non-scratch database path \#{canonical.inspect} (expected under \#{prefix.inspect})"
+      )
+    end
+
+    require File.join(APP_ROOT, "config/application")
+    Rails.application.config.paths["config/database"] = [SCRATCH_DB_YML]
+    Rails.application.config.paths["log"] = [SCRATCH_LOG]
+
+    Rails.application.config.before_initialize do
+      ambient_urls = ENV.keys.grep(/(?:\\A|_)DATABASE_URL\\z/i)
+      assert_oracle(ambient_urls.empty?, "ambient DATABASE_URL selectors leaked: \#{ambient_urls.join(', ')}")
+      assert_oracle(!Fizzy.saas?, "expected non-SaaS mode (SAAS=false)")
+      assert_oracle(Fizzy.db_adapter.sqlite?, "expected sqlite adapter, got \#{Fizzy.db_adapter}")
+
+      db_paths = Rails.application.config.paths["config/database"].existent.map { |p| File.realpath(p) }
+      assert_oracle(db_paths == [SCRATCH_DB_YML], "expected database config path [\#{SCRATCH_DB_YML}], got \#{db_paths.inspect}")
+
+      env_cfg = Rails.application.config.database_configuration.fetch(Rails.env)
+      assert_oracle(!env_cfg.empty?, "empty database_configuration for \#{Rails.env}")
+      env_cfg.each do |name, spec|
+        assert_scratch_db_path!("before_initialize:\#{name}", spec["adapter"], spec["database"])
+      end
+    end
+
+    Rails.application.config.after_initialize do
+      Rails.application.config.action_controller.allow_forgery_protection = true
+      ActionController::Base.allow_forgery_protection = true
+    end
+
+    Rails.application.initialize!
+
+    resolved_configs = ActiveRecord::Base.configurations.configs_for(env_name: Rails.env, include_hidden: true)
+    assert_oracle(!resolved_configs.empty?, "no resolved ActiveRecord database configs for \#{Rails.env}")
+    resolved_configs.each do |cfg|
+      assert_scratch_db_path!("resolved:\#{cfg.name}", cfg.adapter, cfg.database)
+    end
+
+    ActiveRecord::Schema.verbose = false
+    load File.join(APP_ROOT, "db/schema_sqlite.rb")
+
+    identity = Identity.create!(email_address: "oracle@example.com")
+    write_token = identity.access_tokens.create!(description: "oracle write", permission: :write)
+    read_token = identity.access_tokens.create!(description: "oracle read", permission: :read)
+    account = Account.create_with_owner(
+      account: { name: "Oracle Account" },
+      owner: { name: "Oracle Owner", identity: identity }
+    )
+    owner = account.users.find_by!(identity: identity)
+    board = Current.with_account(account) do
+      Current.set(user: owner) do
+        Board.create!(name: "Oracle Board", all_access: true)
+      end
+    end
+    # Seed a deterministic older timestamp so board touch is proven strictly (>)
+    board.update_columns(updated_at: Time.utc(2020, 1, 1, 0, 0, 0))
+
+    sql_post = []
+    sql_get = []
+    active_sql = nil
+    ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      next if active_sql.nil? || payload[:name] == "SCHEMA"
+
+      active_sql << { name: payload[:name], sql: payload[:sql] }
+    end
+
+    def call_app(method:, path:, token: nil, body: nil, extra_headers: {})
+      env = {
+        "REQUEST_METHOD" => method,
+        "SCRIPT_NAME" => "",
+        "PATH_INFO" => path,
+        "QUERY_STRING" => "",
+        "SERVER_NAME" => "example.org",
+        "SERVER_PORT" => "80",
+        "SERVER_PROTOCOL" => "HTTP/1.1",
+        "HTTP_HOST" => "example.org",
+        "HTTP_ACCEPT" => "application/json",
+        "HTTP_USER_AGENT" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        "rack.url_scheme" => "http",
+        "rack.input" => StringIO.new(body || ""),
+        "rack.errors" => StringIO.new
+      }.merge(extra_headers)
+      env["HTTP_AUTHORIZATION"] = "Bearer \#{token}" if token
+      if body
+        env["CONTENT_TYPE"] = "application/json"
+        env["CONTENT_LENGTH"] = body.bytesize.to_s
+      end
+
+      status, headers, resp_body = Rails.application.call(env)
+      chunks = []
+      begin
+        resp_body.each { |chunk| chunks << chunk }
+      ensure
+        resp_body.close if resp_body.respond_to?(:close)
+      end
+      [status, headers, chunks.join]
+    end
+
+    path = "/\#{account.external_account_id}/boards/\#{board.id}/columns.json"
+    payload = JSON.generate({ column: { name: "In Review" } })
+
+    s_unauth, h_unauth, b_unauth = call_app(method: "POST", path: path, body: payload)
+    assert_oracle(s_unauth == 302, "expected unauthenticated POST to return 302, got \#{s_unauth}")
+    assert_oracle(Column.count == 0, "unauthenticated POST must not insert a column")
+
+    s_ro, h_ro, b_ro = call_app(method: "POST", path: path, token: read_token.token, body: payload)
+    assert_oracle(s_ro == 401, "expected read-only token POST to return 401, got \#{s_ro}")
+    assert_oracle(Column.count == 0, "read-only token POST must not insert a column")
+
+    s_csrf, _h_csrf, b_csrf = call_app(
+      method: "POST",
+      path: path,
+      token: write_token.token,
+      body: payload,
+      extra_headers: { "HTTP_SEC_FETCH_SITE" => "cross-site" }
+    )
+    assert_oracle(s_csrf == 422, "expected cross-site POST to be rejected with 422, got \#{s_csrf}")
+    assert_oracle(Column.count == 0, "cross-site POST must not insert a column")
+    assert_oracle(Boards::ColumnsController.allow_forgery_protection == true, "expected forgery protection enabled on controller")
+
+    count_before = Column.count
+    board_updated_before = board.reload.updated_at
+
+    active_sql = sql_post
+    s_post, h_post, b_post = call_app(method: "POST", path: path, token: write_token.token, body: payload)
+    active_sql = nil
+
+    count_after = Column.count
+    created_col = board.columns.order(:created_at).last
+    board_updated_after = board.reload.updated_at
+    post_json = JSON.parse(b_post)
+
+    expected_location = "/\#{account.external_account_id}/boards/\#{board.id}/columns/\#{created_col.id}.json"
+    expected_cards_url = "http://example.org/\#{account.external_account_id}/boards/\#{board.id}/columns/\#{created_col.id}/cards"
+    board_update_sql_seen = sql_post.any? { |e| e[:sql].include?('UPDATE "boards" SET "updated_at" = ?') }
+
+    assert_oracle(s_post == 201, "expected write POST to return 201, got \#{s_post}")
+    assert_oracle(h_post["content-type"].to_s.include?("application/json"), "expected JSON content-type")
+    assert_oracle(h_post["location"] == expected_location, "expected Location \#{expected_location}, got \#{h_post["location"]}")
+    assert_oracle(count_before == 0 && count_after == 1, "expected column count 0 -> 1, got \#{count_before} -> \#{count_after}")
+    assert_oracle(created_col.account_id == account.id, "column account_id mismatch")
+    assert_oracle(created_col.board_id == board.id, "column board_id mismatch")
+    assert_oracle(created_col.name == "In Review", "column name mismatch")
+    assert_oracle(created_col[:color] == "var(--color-card-default)", "column default color mismatch")
+    assert_oracle(created_col.position == 1, "expected column position 1, got \#{created_col.position}")
+    assert_oracle(board_updated_after > board_updated_before, "expected board.updated_at to advance strictly (\#{board_updated_before} -> \#{board_updated_after})")
+    assert_oracle(board_update_sql_seen, "expected captured UPDATE boards SQL statement")
+    assert_oracle(post_json["id"] == created_col.id, "response JSON id mismatch")
+    assert_oracle(post_json["name"] == "In Review", "response JSON name mismatch")
+    assert_oracle(post_json["cards_url"] == expected_cards_url, "response JSON cards_url mismatch")
+
+    active_sql = sql_get
+    s_get, h_get, b_get = call_app(method: "GET", path: path, token: read_token.token)
+    active_sql = nil
+
+    get_json = JSON.parse(b_get)
+    assert_oracle(s_get == 200, "expected GET index to return 200, got \#{s_get}")
+    assert_oracle(get_json.is_a?(Array) && get_json.size == 1, "expected 1 column in GET index")
+
+    expected_color = { "name" => "Blue", "value" => created_col[:color] }
+    iso8601_utc = /\\A\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z\\z/
+    persisted_created_at = created_col.created_at.utc
+
+    validate_column_json = lambda do |obj, label|
+      assert_oracle(obj.is_a?(Hash), "\#{label}: expected JSON object")
+      assert_oracle(obj["id"] == created_col.id, "\#{label}: id mismatch")
+      assert_oracle(obj["name"] == created_col.name, "\#{label}: name mismatch")
+      assert_oracle(obj["color"] == expected_color, "\#{label}: color mismatch (got \#{obj["color"].inspect})")
+      assert_oracle(obj["cards_url"] == expected_cards_url, "\#{label}: cards_url mismatch")
+      raw_ts = obj["created_at"].to_s
+      assert_oracle(iso8601_utc.match?(raw_ts), "\#{label}: expected ISO8601 UTC created_at, got \#{raw_ts.inspect}")
+      parsed_ts = Time.iso8601(raw_ts).utc
+      assert_oracle(
+        (parsed_ts - persisted_created_at).abs < 0.001,
+        "\#{label}: created_at \#{parsed_ts.iso8601(6)} does not match persisted \#{persisted_created_at.iso8601(6)}"
+      )
+    end
+
+    validate_column_json.call(post_json, "POST")
+    validate_column_json.call(get_json.first, "GET[0]")
+    assert_oracle(get_json.first["created_at"] == post_json["created_at"], "GET[0] created_at must match POST created_at")
+    assert_oracle(get_json.first == post_json, "GET index column JSON must match POST response JSON")
+
+    # Relational canonical representation (independently canonicalizes actual parsed POST and GET payloads)
+    canonicalize_str = lambda do |s|
+      s.to_s
+       .gsub(created_col.id, "<column_1_id>")
+       .gsub(board.id, "<board_id>")
+       .gsub(account.id, "<account_id>")
+    end
+
+    canonicalize_column_json = lambda do |obj|
+      {
+        "id" => canonicalize_str.call(obj["id"]),
+        "name" => obj["name"],
+        "color" => obj["color"],
+        "created_at" => "<iso8601_utc>",
+        "cards_url" => canonicalize_str.call(obj["cards_url"])
+      }
+    end
+
+    canonical = {
+      unauth_status: s_unauth,
+      unauth_location: h_unauth["location"],
+      read_only_post_status: s_ro,
+      cross_site_post_status: s_csrf,
+      post_status: s_post,
+      post_location: canonicalize_str.call(h_post["location"]),
+      post_body: canonicalize_column_json.call(post_json),
+      db_created_column: {
+        id: canonicalize_str.call(created_col.id),
+        account_id: canonicalize_str.call(created_col.account_id),
+        board_id: canonicalize_str.call(created_col.board_id),
+        name: created_col.name,
+        color_value: created_col[:color],
+        position: created_col.position
+      },
+      board_touched_strict: board_updated_after > board_updated_before && board_update_sql_seen,
+      get_status: s_get,
+      get_body: get_json.map { |entry| canonicalize_column_json.call(entry) }
+    }
+
+    native_exts = $LOADED_FEATURES.select { |f| f.end_with?(".bundle", ".so") }
+
+    result = {
+      pins: {
+        ruby: RUBY_VERSION,
+        rails: Rails.version,
+        rack: Rack.release,
+        sqlite3: SQLite3::VERSION,
+        sqlite_lib: SQLite3::SQLITE_VERSION,
+        db_path: ActiveRecord::Base.connection_db_config.database
+      },
+      entry_point: "Rails.application.call(env)",
+      request_path_template: "/:external_account_id/boards/:board_id/columns.json",
+      comparison_mode: "structural_relational",
+      allow_forgery_protection: Boards::ColumnsController.allow_forgery_protection,
+      unauth: { status: s_unauth, location: h_unauth["location"], body_bytes: b_unauth.bytesize },
+      read_only_post: { status: s_ro, body_bytes: b_ro.bytesize },
+      cross_site_post: { status: s_csrf, body_bytes: b_csrf.bytesize },
+      post_create: {
+        status: s_post,
+        content_type: h_post["content-type"],
+        location: h_post["location"],
+        body: post_json
+      },
+      db_effects: {
+        column_count_before: count_before,
+        column_count_after: count_after,
+        created_column: {
+          id: created_col.id,
+          account_id: created_col.account_id,
+          board_id: created_col.board_id,
+          name: created_col.name,
+          color_value: created_col[:color],
+          position: created_col.position
+        },
+        board_updated_before: board_updated_before.utc.iso8601(6),
+        board_updated_after: board_updated_after.utc.iso8601(6),
+        board_touched: board_updated_after > board_updated_before,
+        board_update_sql_seen: board_update_sql_seen
+      },
+      get_index: {
+        status: s_get,
+        content_type: h_get["content-type"],
+        count: get_json.size,
+        body: get_json
+      },
+      canonical: canonical,
+      inventory: {
+        loaded_features_total: $LOADED_FEATURES.size,
+        native_extensions_count: native_exts.size,
+        middleware_count: Rails.application.middleware.size,
+        sql_post_count: sql_post.size,
+        sql_get_count: sql_get.size
+      }
+    }
+    if INCLUDE_SQL
+      result[:sql_post] = sql_post
+      result[:sql_get] = sql_get
+    end
+
+    puts JSON.pretty_generate(result)
+  RUBY
+end
+
+before = snapshot_app_state(app)
+
+Dir.mktmpdir("indus-fizzy-oracle-") do |raw_scratch|
+  scratch = File.realpath(raw_scratch)
+  db_yml = File.join(scratch, "database.yml")
+  primary_db = File.join(scratch, "primary.sqlite3")
+  cable_db = File.join(scratch, "cable.sqlite3")
+  log_file = File.join(scratch, "test.log")
+  bootsnap_dir = File.join(scratch, "bootsnap")
+  Dir.mkdir(bootsnap_dir)
+
+  File.write(db_yml, <<~YAML)
+    default: &default
+      adapter: sqlite3
+      pool: 5
+      timeout: 5000
+
+    test:
+      primary:
+        <<: *default
+        database: #{primary_db}
+      cable:
+        <<: *default
+        database: #{cable_db}
+  YAML
+
+  driver = File.join(scratch, "driver.rb")
+  File.write(driver, build_driver_source(
+    app: app,
+    scratch: scratch,
+    db_yml: db_yml,
+    log_file: log_file,
+    include_sql: include_sql
+  ))
+
+  env = {}
+  ENV.keys.grep(/(?:\A|_)DATABASE_URL\z/i).each { |k| env[k] = nil }
+  %w[STREAM_TRACE DISABLE_CSP CI RAILS_MASTER_KEY SOLID_QUEUE_IN_PUMA].each { |k| env[k] = nil }
+  env.merge!(
+    "RAILS_ENV" => "test",
+    "SAAS" => "false",
+    "DATABASE_ADAPTER" => "sqlite",
+    "MULTI_TENANT" => "true",
+    "BOOTSNAP_CACHE_DIR" => bootsnap_dir,
+    "BUNDLE_GEMFILE" => File.join(app, "Gemfile")
+  )
+
+  stdout, stderr, status = Open3.capture3(
+    env,
+    "timeout", "-k", "2", "30",
+    RbConfig.ruby, "-S", "bundle", "exec", RbConfig.ruby, driver,
+    chdir: app
+  )
+
+  after = snapshot_app_state(app)
+  mtime_changes = (before.keys | after.keys).select { |k| before[k] != after[k] }
+
+  unless status.success?
+    $stderr.puts stderr unless stderr.empty?
+    $stderr.puts stdout unless stdout.empty?
+    exit_desc = status.exitstatus ? "exit #{status.exitstatus}" : "signal #{status.termsig || 'unknown'}"
+    abort "fizzy oracle failed (#{exit_desc})"
+  end
+
+  unless mtime_changes.empty?
+    abort "fizzy storage/log/tmp size/mtime changed: #{mtime_changes.join(', ')}"
+  end
+
+  result = JSON.parse(stdout)
+  result["pins"]["fizzy_commit"] = git_head(app)
+  result["storage_log_tmp_mtime_changes"] = 0
+
+  if json_output
+    puts JSON.pretty_generate(result)
+  else
+    pins = result["pins"]
+    inv = result["inventory"]
+    puts "fizzy-request-oracle: OK (CRuby #{pins['ruby']}, Rails #{pins['rails']}, Rack #{pins['rack']}, sqlite3 #{pins['sqlite3']}/#{pins['sqlite_lib']})"
+    puts "  entry:  #{result['entry_point']} -> POST/GET #{result['request_path_template']}"
+    puts "  auth:   unauth=#{result['unauth']['status']} read_only_post=#{result['read_only_post']['status']} cross_site_post=#{result['cross_site_post']['status']} write_post=#{result['post_create']['status']} read_get=#{result['get_index']['status']}"
+    puts "  db:     columns #{result['db_effects']['column_count_before']} -> #{result['db_effects']['column_count_after']} (pos=#{result['db_effects']['created_column']['position']}, board_touched=#{result['db_effects']['board_touched']}, board_update_sql=#{result['db_effects']['board_update_sql_seen']})"
+    puts "  trace:  sql_post=#{inv['sql_post_count']} sql_get=#{inv['sql_get_count']} middleware=#{inv['middleware_count']} native_exts=#{inv['native_extensions_count']} loaded=#{inv['loaded_features_total']} storage_log_tmp_mtime_changes=0"
+  end
+end

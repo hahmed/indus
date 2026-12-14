@@ -1,0 +1,354 @@
+#!/usr/bin/env ruby
+# CRuby reference oracle for the minimal conventional Rails 8.2.0.alpha +
+# Rack 3.2.7 + SQLite3 2.9.6 intermediate fixture (NOT flagship Fizzy proof).
+#
+# Usage: tools/minimal-rails-oracle [--json] [--sql] [--print-load-path] [--print-allowed-roots]
+require "json"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+
+args = ARGV.dup
+json_output = !args.delete("--json").nil?
+include_sql = !args.delete("--sql").nil?
+print_load_path = !args.delete("--print-load-path").nil?
+print_allowed_roots = !args.delete("--print-allowed-roots").nil?
+abort "usage: tools/minimal-rails-oracle [--json] [--sql] [--print-load-path] [--print-allowed-roots]" unless args.empty?
+
+APP_DIR = File.realpath(File.expand_path("../test/fixtures/minimal_rails_api", __dir__))
+RAILS_GIT_PREFIX = "rails-4658033fa3b3"
+PINNED_GEMS = {
+  "rack" => "3.2.7",
+  "rack-session" => "2.1.2",
+  "rack-test" => "2.2.0",
+  "sqlite3" => "2.9.6",
+  "date" => "3.6.0",
+  "json" => "2.21.2",
+  "openssl" => "4.0.0",
+  "zeitwerk" => "2.8.3",
+  "concurrent-ruby" => "1.3.8",
+  "i18n" => "1.15.2",
+  "tzinfo" => "2.0.6",
+  "logger" => "1.7.0",
+  "base64" => "0.3.0",
+  "bigdecimal" => "4.1.3",
+  "strscan" => "3.1.8",
+  "stringio" => "3.2.0",
+  "erb" => "6.0.7",
+  "erubi" => "1.13.1",
+  "psych" => "5.5.0",
+  "securerandom" => "0.4.1",
+  "timeout" => "0.6.1",
+  "tsort" => "0.2.0",
+  "uri" => "1.1.2"
+}.freeze
+
+def find_rails_git_dir
+  Gem.path.each do |dir|
+    candidate = File.join(dir, "bundler/gems", RAILS_GIT_PREFIX)
+    return File.realpath(candidate) if File.directory?(candidate)
+  end
+  abort "pinned Rails git checkout (#{RAILS_GIT_PREFIX}) not found in Gem.path"
+end
+
+def resolve_pinned_gem_paths
+  resolved = {}
+  PINNED_GEMS.each do |name, ver|
+    specs = Gem::Specification.find_all_by_name(name, "= #{ver}")
+    spec = specs.find { |s| !s.missing_extensions? } || specs.first
+    abort "missing pinned gem #{name} (= #{ver})" unless spec
+    resolved[name] = {
+      version: ver,
+      paths: spec.full_require_paths.select { |p| File.directory?(p) }.map { |p| File.realpath(p) }
+    }
+  end
+  resolved
+end
+
+rails_dir = find_rails_git_dir
+rails_libs = %w[activesupport activemodel activerecord actionpack actionview railties].map do |sub|
+  path = File.join(rails_dir, sub, "lib")
+  abort "missing Rails component lib: #{path}" unless File.directory?(path)
+  File.realpath(path)
+end
+pinned_gem_map = resolve_pinned_gem_paths
+gem_libs = pinned_gem_map.values.flat_map { |entry| entry[:paths] }
+stdlib_roots = [RbConfig::CONFIG["rubylibdir"], RbConfig::CONFIG["rubyarchdir"]].select { |p| p && File.directory?(p) }.map { |p| File.realpath(p) }.uniq
+allowed_roots = (rails_libs + gem_libs + stdlib_roots).uniq
+
+if print_load_path
+  puts allowed_roots
+  exit 0
+end
+
+if print_allowed_roots
+  puts JSON.pretty_generate({
+    role: "STRICT_PINNED_MINIMAL_RAILS_INTERMEDIATE_LOAD_PATH_MANIFEST_NOT_FIZZY_FULL_GEMSTACK",
+    ruby_version: RUBY_VERSION,
+    rails_git_prefix: RAILS_GIT_PREFIX,
+    rails_libs: rails_libs,
+    pinned_gems: pinned_gem_map.transform_values { |v| { version: v[:version], paths: v[:paths] } },
+    stdlib_roots: stdlib_roots,
+    allowed_roots: allowed_roots
+  })
+  exit 0
+end
+
+def build_driver_source(app:, scratch:, db_yml:, log_file:, rails_libs:, include_sql:)
+  <<~RUBY
+    #{PINNED_GEMS.map { |name, ver| "gem #{name.dump}, \"= #{ver}\"" }.join("\n")}
+    #{rails_libs.inspect}.reverse_each { |p| $LOAD_PATH.unshift(p) unless $LOAD_PATH.include?(p) }
+
+    require "json"
+    require "stringio"
+    require "time"
+    require "rack"
+
+    APP_ROOT = #{app.dump}
+    SCRATCH_ROOT = #{scratch.dump}
+    SCRATCH_DB_YML = #{db_yml.dump}
+    SCRATCH_LOG = #{log_file.dump}
+    INCLUDE_SQL = #{include_sql}
+
+    def assert_oracle(condition, message)
+      raise "minimal-rails-oracle assertion failed: \#{message}" unless condition
+    end
+
+    def assert_scratch_db_path!(label, adapter, raw_db)
+      assert_oracle(adapter.to_s == "sqlite3", "\#{label}: expected sqlite3 adapter, got \#{adapter.inspect}")
+      expanded = File.expand_path(raw_db.to_s, APP_ROOT)
+      parent = File.dirname(expanded)
+      canonical = File.directory?(parent) ? File.join(File.realpath(parent), File.basename(expanded)) : expanded
+      prefix = SCRATCH_ROOT + File::SEPARATOR
+      assert_oracle(
+        canonical.start_with?(prefix),
+        "\#{label}: refusing non-scratch database path \#{canonical.inspect} (expected under \#{prefix.inspect})"
+      )
+    end
+
+    require File.join(APP_ROOT, "config/application")
+    Rails.application.config.paths["config/database"] = [SCRATCH_DB_YML]
+    Rails.application.config.paths["log"] = [SCRATCH_LOG]
+
+    Rails.application.config.before_initialize do
+      ambient_urls = ENV.keys.grep(/(?:\\A|_)DATABASE_URL\\z/i)
+      assert_oracle(ambient_urls.empty?, "ambient DATABASE_URL selectors leaked: \#{ambient_urls.join(', ')}")
+      db_paths = Rails.application.config.paths["config/database"].existent.map { |p| File.realpath(p) }
+      assert_oracle(db_paths == [SCRATCH_DB_YML], "unexpected database config path: \#{db_paths.inspect}")
+      env_cfg = Rails.application.config.database_configuration.fetch(Rails.env)
+      assert_oracle(!env_cfg.empty?, "empty database_configuration")
+      env_cfg.each { |name, spec| assert_scratch_db_path!("before_initialize:\#{name}", spec["adapter"], spec["database"]) }
+    end
+
+    Rails.application.initialize!
+
+    resolved = ActiveRecord::Base.configurations.configs_for(env_name: Rails.env, include_hidden: true)
+    assert_oracle(!resolved.empty?, "no resolved ActiveRecord configs")
+    resolved.each { |cfg| assert_scratch_db_path!("resolved:\#{cfg.name}", cfg.adapter, cfg.database) }
+
+    ActiveRecord::Schema.verbose = false
+    load File.join(APP_ROOT, "db/schema.rb")
+
+    write_token = AccessToken.create!(token: "oracle-write-token", permission: "write")
+    read_token = AccessToken.create!(token: "oracle-read-token", permission: "read")
+
+    sql_post = []
+    sql_get = []
+    active_sql = nil
+    ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      next if active_sql.nil? || payload[:name] == "SCHEMA"
+      active_sql << { name: payload[:name], sql: payload[:sql] }
+    end
+
+    def call_app(method:, path:, token: nil, body: nil)
+      env = {
+        "REQUEST_METHOD" => method,
+        "SCRIPT_NAME" => "",
+        "PATH_INFO" => path,
+        "QUERY_STRING" => "",
+        "SERVER_NAME" => "example.org",
+        "SERVER_PORT" => "80",
+        "SERVER_PROTOCOL" => "HTTP/1.1",
+        "HTTP_HOST" => "example.org",
+        "HTTP_ACCEPT" => "application/json",
+        "rack.url_scheme" => "http",
+        "rack.input" => StringIO.new(body || ""),
+        "rack.errors" => StringIO.new
+      }
+      env["HTTP_AUTHORIZATION"] = "Bearer \#{token}" if token
+      if body
+        env["CONTENT_TYPE"] = "application/json"
+        env["CONTENT_LENGTH"] = body.bytesize.to_s
+      end
+      status, headers, resp_body = Rails.application.call(env)
+      chunks = []
+      begin
+        resp_body.each { |chunk| chunks << chunk }
+      ensure
+        resp_body.close if resp_body.respond_to?(:close)
+      end
+      [status, headers, chunks.join]
+    end
+
+    payload = JSON.generate({ item: { name: "In Review" } })
+
+    s_unauth, _, _ = call_app(method: "POST", path: "/items", body: payload)
+    assert_oracle(s_unauth == 401, "expected unauth POST 401, got \#{s_unauth}")
+    assert_oracle(Item.count == 0, "unauth POST must not insert")
+
+    s_ro, _, _ = call_app(method: "POST", path: "/items", token: read_token.token, body: payload)
+    assert_oracle(s_ro == 401, "expected read-only POST 401, got \#{s_ro}")
+    assert_oracle(Item.count == 0, "read-only POST must not insert")
+
+    active_sql = sql_post
+    s_post, h_post, b_post = call_app(method: "POST", path: "/items", token: write_token.token, body: payload)
+    active_sql = nil
+
+    created = Item.order(:id).last
+    post_json = JSON.parse(b_post)
+    assert_oracle(s_post == 201, "expected write POST 201, got \#{s_post}")
+    assert_oracle(h_post["content-type"].to_s.include?("application/json"), "expected JSON content-type")
+    assert_oracle(h_post["location"] == "/items/\#{created.id}", "unexpected Location \#{h_post["location"].inspect}")
+    assert_oracle(Item.count == 1, "expected Item.count == 1")
+
+    active_sql = sql_get
+    s_get, h_get, b_get = call_app(method: "GET", path: "/items", token: read_token.token)
+    active_sql = nil
+
+    get_json = JSON.parse(b_get)
+    assert_oracle(s_get == 200, "expected GET 200, got \#{s_get}")
+    assert_oracle(get_json.is_a?(Array) && get_json.size == 1, "expected 1 item in GET")
+
+    iso8601_utc = /\\A\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z\\z/
+    persisted_ts = created.created_at.utc
+    validate_item = lambda do |obj, label|
+      assert_oracle(obj.is_a?(Hash), "\#{label}: expected Hash")
+      assert_oracle(obj["id"] == created.id, "\#{label}: id mismatch")
+      assert_oracle(obj["name"] == "In Review", "\#{label}: name mismatch")
+      assert_oracle(obj["position"] == 1, "\#{label}: position mismatch")
+      raw_ts = obj["created_at"].to_s
+      assert_oracle(iso8601_utc.match?(raw_ts), "\#{label}: invalid ISO8601 UTC \#{raw_ts.inspect}")
+      parsed = Time.iso8601(raw_ts).utc
+      assert_oracle((parsed - persisted_ts).abs < 0.001, "\#{label}: created_at mismatch vs persisted")
+    end
+
+    validate_item.call(post_json, "POST")
+    validate_item.call(get_json.first, "GET[0]")
+    assert_oracle(get_json.first == post_json, "GET[0] must match POST payload")
+
+    canon_item = lambda do |obj|
+      {
+        "id" => (obj["id"] == created.id ? "<item_1_id>" : obj["id"]),
+        "name" => obj["name"],
+        "position" => obj["position"],
+        "created_at" => "<iso8601_utc>"
+      }
+    end
+
+    native_exts = $LOADED_FEATURES.select { |f| f.end_with?(".bundle", ".so") }.map do |f|
+      f.sub(%r{.*/ruby/4\\.0\\.0/}, "stdlib:").sub(%r{.*/gems/}, "gem:")
+    end.sort
+
+    result = {
+      role: "INTERMEDIATE_MINIMAL_CONVENTIONAL_RAILS_DB_ORACLE_NOT_FIZZY_PROOF",
+      comparison_mode: "structural_relational",
+      pins: {
+        ruby: RUBY_VERSION,
+        rails: Rails.version,
+        rack: Rack.release,
+        sqlite3: SQLite3::VERSION,
+        sqlite_lib: SQLite3::SQLITE_VERSION,
+        date: Date::VERSION,
+        json: JSON::VERSION,
+        openssl: OpenSSL::VERSION,
+        zeitwerk: Zeitwerk::VERSION,
+        bigdecimal: BigDecimal::VERSION,
+        db_path: ActiveRecord::Base.connection_db_config.database
+      },
+      entry_point: "Rails.application.call(env)",
+      statuses: { unauth: s_unauth, read_only_post: s_ro, write_post: s_post, read_get: s_get },
+      post_create: { status: s_post, content_type: h_post["content-type"], location: h_post["location"], body: post_json },
+      get_index: { status: s_get, content_type: h_get["content-type"], body: get_json },
+      db_effects: { item_count_before: 0, item_count_after: Item.count, created_item: { id: created.id, name: created.name, position: created.position } },
+      canonical: {
+        unauth_status: s_unauth,
+        read_only_post_status: s_ro,
+        post_status: s_post,
+        post_location: h_post["location"].sub("/\#{created.id}", "/<item_1_id>"),
+        post_body: canon_item.call(post_json),
+        get_status: s_get,
+        get_body: get_json.map { |entry| canon_item.call(entry) }
+      },
+      inventory: {
+        loaded_features_total: $LOADED_FEATURES.size,
+        native_extensions_count: native_exts.size,
+        native_extensions: native_exts,
+        middleware_count: Rails.application.middleware.size,
+        sql_post_count: sql_post.size,
+        sql_get_count: sql_get.size
+      }
+    }
+    if INCLUDE_SQL
+      result[:sql_post] = sql_post
+      result[:sql_get] = sql_get
+    end
+    puts JSON.pretty_generate(result)
+  RUBY
+end
+
+Dir.mktmpdir("indus-minimal-rails-") do |raw_scratch|
+  scratch = File.realpath(raw_scratch)
+  db_yml = File.join(scratch, "database.yml")
+  primary_db = File.join(scratch, "primary.sqlite3")
+  log_file = File.join(scratch, "test.log")
+
+  File.write(db_yml, <<~YAML)
+    test:
+      primary:
+        adapter: sqlite3
+        pool: 5
+        timeout: 5000
+        database: #{primary_db}
+  YAML
+
+  driver = File.join(scratch, "driver.rb")
+  File.write(driver, build_driver_source(
+    app: APP_DIR,
+    scratch: scratch,
+    db_yml: db_yml,
+    log_file: log_file,
+    rails_libs: rails_libs,
+    include_sql: include_sql
+  ))
+
+  env = { "RAILS_ENV" => "test", "RAILS_MASTER_KEY" => nil, "CI" => nil }
+  ENV.keys.grep(/(?:\A|_)DATABASE_URL\z/i).each { |k| env[k] = nil }
+
+  stdout, stderr, status = Open3.capture3(
+    env,
+    "timeout", "-k", "2", "30",
+    RbConfig.ruby, driver,
+    chdir: APP_DIR
+  )
+
+  unless status.success?
+    $stderr.puts stderr unless stderr.empty?
+    $stderr.puts stdout unless stdout.empty?
+    exit_desc = status.exitstatus ? "exit #{status.exitstatus}" : "signal #{status.termsig || 'unknown'}"
+    abort "minimal-rails-oracle failed (#{exit_desc})"
+  end
+
+  result = JSON.parse(stdout)
+  if json_output
+    puts JSON.pretty_generate(result)
+  else
+    pins = result["pins"]
+    st = result["statuses"]
+    inv = result["inventory"]
+    puts "minimal-rails-oracle: OK [#{result['role']}]"
+    puts "  pins:  CRuby #{pins['ruby']}, Rails #{pins['rails']}, Rack #{pins['rack']}, sqlite3 #{pins['sqlite3']}/#{pins['sqlite_lib']}, date #{pins['date']}, json #{pins['json']}, openssl #{pins['openssl']}"
+    puts "  auth:  unauth=#{st['unauth']} read_only_post=#{st['read_only_post']} write_post=#{st['write_post']} read_get=#{st['read_get']}"
+    puts "  db:    items 0 -> #{result['db_effects']['item_count_after']} (pos=#{result['db_effects']['created_item']['position']})"
+    puts "  trace: sql_post=#{inv['sql_post_count']} sql_get=#{inv['sql_get_count']} middleware=#{inv['middleware_count']} native_exts=#{inv['native_extensions_count']} loaded=#{inv['loaded_features_total']}"
+  end
+end

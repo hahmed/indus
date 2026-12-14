@@ -56,6 +56,7 @@ def __gc_run(fp)
   end
   nglobals = __ld32(globals)
   globals = globals + 4
+  sweeps_base = globals + nglobals * 8
 
   # ---- roots: globals
   k = 0
@@ -89,6 +90,19 @@ def __gc_run(fp)
     __gc_scan(obj, tid, from, from_end, bitmap, types)
     free = __ld(g + 72)
     wtop = __ld(g + 80)
+  end
+
+  # ---- sweep native arenas: retire payloads not marked in this collection epoch
+  nsweeps = __ld32(sweeps_base)
+  sweeps = sweeps_base + 4
+  k = 0
+  while k < nsweeps
+    root = __ld(g + __ld32(sweeps + k * 12))
+    if root != 0
+      sfn = __ld32(sweeps + k * 12 + 4) | __wshl(__ld32(sweeps + k * 12 + 8), 32)
+      __gc_native_call(sfn, root, __ld(g + 64) + 1, 0)
+    end
+    k = k + 1
   end
 
   # ---- swap spaces; the caller continues bumping in to-space
@@ -271,7 +285,7 @@ def __gc_size(p, desc, types)
     16 + __ld(p - 16) * 8
   elsif kind == 2
     16 + __ld(p - 16) * 24
-  elsif kind == 3
+  elsif kind == 3 || kind == 6
     __ld32(desc + 4)
   else
     # poly: the tag in word 0 names the class
@@ -446,6 +460,23 @@ def __gc_scan(obj, tid, from, from_end, bitmap, types)
       __gc_forward(obj + off, ftid, from, from_end, __ld(g + 72), __ld(g + 80), bitmap, types)
       i = i + 1
     end
+  elsif kind == 6
+    nf = __ld32(desc + 8)
+    i = 0
+    while i < nf
+      off = __ld32(desc + 28 + i * 8)
+      ftid = __ld32(desc + 32 + i * 8)
+      __gc_forward(obj + off, ftid, from, from_end, __ld(g + 72), __ld(g + 80), bitmap, types)
+      i = i + 1
+    end
+    if __ld(g + 120) == 0
+      root = __ld(g + __ld32(desc + 12))
+      payload = __ld(obj + __ld32(desc + 16))
+      if root != 0 && payload != 0
+        mfn = __ld32(desc + 20) | __wshl(__ld32(desc + 24), 32)
+        __gc_native_call(mfn, root, payload, __ld(g + 64) + 1)
+      end
+    end
   elsif kind == 4
     tag = __ld(obj)
     np = __ld32(desc + 4)
@@ -576,6 +607,13 @@ def __gc_reloc(slot, tid, to, free, delta, types)
     i = 0
     while i < nf
       __gc_reloc(p + __ld32(desc + 12 + i * 8), __ld32(desc + 16 + i * 8), to, free, delta, types)
+      i = i + 1
+    end
+  elsif kind == 6
+    nf = __ld32(desc + 8)
+    i = 0
+    while i < nf
+      __gc_reloc(p + __ld32(desc + 28 + i * 8), __ld32(desc + 32 + i * 8), to, free, delta, types)
       i = i + 1
     end
   elsif kind == 4

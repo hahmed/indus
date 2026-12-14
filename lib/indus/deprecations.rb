@@ -1,4 +1,5 @@
 require_relative "module_hooks"
+require_relative "namespaces"
 
 module Indus
   # A declaration is safe to elaborate without runtime warning machinery only
@@ -32,14 +33,13 @@ module Indus
         body = Prism.parse("__compiler_unavailable(#{reason.dump})").value.statements
         return node.copy(body: body)
       end
-      changes = {}
-      node.class.instance_method(:initialize).parameters.map(&:last).each do |field|
-        next if %i[source node_id location flags].include?(field) || !node.respond_to?(field)
+      changes = nil
+      Indus.ast_fields(node.class).each do |field|
         value = node.public_send(field)
         mapped = rewrite(value)
-        changes[field] = mapped unless mapped.equal?(value) || mapped == value
+        (changes ||= {})[field] = mapped unless mapped.equal?(value) || mapped == value
       end
-      changes.empty? ? node : node.copy(**changes)
+      changes ? node.copy(**changes) : node
     end
 
     def key(owner, node) = [owner.to_sym, node.location.start_offset]

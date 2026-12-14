@@ -12,6 +12,7 @@ module OpenSSLBootstrap
     build_dir = File.expand_path("../../../build/openssl-bootstrap", __dir__)
     FileUtils.mkdir_p(build_dir)
     profile = JSON.parse(File.read(ENV.fetch("INDUS_OPENSSL_PROFILE", File.join(build_dir, "profile.json"))))
+    raise "unsupported reference profile version" unless profile["profile_version"] == 2
     raise "unsupported reference profile" unless profile.values_at("ruby", "openssl_gem") == ["4.0.9", "4.0.0"]
     raise "socket target platform mismatch" unless profile.fetch('platform') == RUBY_PLATFORM
     raise "unsupported io-wait initialization profile" unless profile.fetch('io_wait') == {
@@ -25,8 +26,12 @@ module OpenSSLBootstrap
     registry.feature_alias('io/wait', of: 'io/wait.so')
     registry.imported_class(:"OpenSSL::Buffering::Buffer") unless arguments[0] == 'store'
     registry.reference_instance_methods(:String, names: profile.fetch('string_methods').map(&:to_sym))
-    crypto = Indus::Native::Library.new(ENV.fetch("INDUS_LIBCRYPTO", "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"))
-    ssl = Indus::Native::Library.new(ENV.fetch("INDUS_LIBSSL", "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"))
+    registry.imported_class(:IO)
+    registry.reference_instance_methods(:IO,
+      names: profile.fetch('io_methods').map(&:to_sym),
+      own: profile.fetch('io_own_methods').map(&:to_sym))
+    crypto = Indus::Native::Library.new(ENV.fetch("INDUS_LIBCRYPTO"))
+    ssl = Indus::Native::Library.new(ENV.fetch("INDUS_LIBSSL"))
     {
       store: [crypto, "X509_STORE_new", [], :pointer],
       free_store: [crypto, "X509_STORE_free", [:pointer], :void],

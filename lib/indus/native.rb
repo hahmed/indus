@@ -68,7 +68,9 @@ module Indus
       def initialize
         @class_contracts = {}
         @arena_classes = {}
+        @inline_classes = {}
         @reference_methods = {}
+        @reference_own_methods = {}
         @features = {}
         @callbacks = {}
         @word_layouts = {}
@@ -202,13 +204,18 @@ module Indus
 
       def class_contracts = @class_contracts.dup.freeze
       def reference_methods = @reference_methods.dup.freeze
+      def reference_own_methods = @reference_own_methods.dup.freeze
 
-      def reference_instance_methods(owner, names:)
+      def reference_instance_methods(owner, names:, own: nil)
         raise Error, "native registry is sealed" if @sealed
-        raise Error, "reference method schema needs a core class Symbol" unless %i[String Array Hash].include?(owner)
+        raise Error, "reference method schema needs a core class Symbol" unless %i[String Array Hash IO].include?(owner)
         raise Error, "duplicate reference method schema: #{owner}" if @reference_methods.key?(owner)
         raise Error, "reference methods need literal Symbol identities" unless names.is_a?(Array) && names.all? { _1.is_a?(Symbol) }
+        unless own.nil? || (own.is_a?(Array) && own.all? { _1.is_a?(Symbol) })
+          raise Error, "reference own methods need literal Symbol identities"
+        end
         @reference_methods[owner] = names.uniq.freeze
+        @reference_own_methods[owner] = own.uniq.freeze if own
       end
 
       # Imported native types cannot use the ordinary Ruby allocation protocol.
@@ -227,7 +234,7 @@ module Indus
       # Explicit C-owned arena membership, not a general allocation exemption.
       # The factory's ownership is a trusted adapter obligation; no managed
       # VALUE or pointer is admitted by this fixed native-word ABI.
-      def arena_class(name, root:, allocate:, word:, check: nil)
+      def arena_class(name, root:, allocate:, word:, check: nil, mark: nil, sweep: nil, pressure: nil)
         raise Error, "native registry is sealed" if @sealed
         owner = @roots.fetch(root) { raise Error, "unregistered arena root #{root}" }
         factory = fetch(allocate)
@@ -239,20 +246,41 @@ module Indus
         unless check.nil? || check.is_a?(Symbol) && /\A__native_\w+\z/.match?(check.to_s)
           raise Error, "arena allocation check needs a reserved method Symbol"
         end
+        mark_sig = sweep_sig = nil
+        if mark || sweep || pressure
+          raise Error, "arena reclamation requires paired mark, sweep, and pressure bindings" unless mark && sweep && pressure
+          mark_sig, sweep_sig, pressure_sig = fetch(mark), fetch(sweep), fetch(pressure)
+          unless mark_sig.arguments == %i[pointer pointer size_t] && mark_sig.result == :void &&
+              mark_sig.library.equal?(owner.allocator.library)
+            raise Error, "arena mark needs void(pointer, pointer, size_t) from its root's owned library"
+          end
+          unless sweep_sig.arguments == %i[pointer size_t] && sweep_sig.result == :void &&
+              sweep_sig.library.equal?(owner.allocator.library)
+            raise Error, "arena sweep needs void(pointer, size_t) from its root's owned library"
+          end
+          unless pressure_sig.arguments == [:pointer] && pressure_sig.result == :size_t &&
+              pressure_sig.library.equal?(owner.allocator.library)
+            raise Error, "arena pressure needs size_t(pointer) from its root's owned library"
+          end
+        end
         imported_class(name, allocator: :__native_allocate_from_arena)
-        @arena_classes[name] = { root: owner, allocate: allocate, word: word, check: check }.freeze
+        @arena_classes[name] = {
+          root: owner, allocate: allocate, word: word, check: check,
+          mark: mark_sig, sweep: sweep_sig, pressure: pressure,
+        }.freeze
       end
 
       def arena_stage_source(name)
         contract = @arena_classes.fetch(name)
-        root, allocate, word, check = contract.values_at(:root, :allocate, :word, :check)
+        root, allocate, word, check, pressure = contract.values_at(:root, :allocate, :word, :check, :pressure)
+        pressure_source = pressure ? "  GC.start if __native_call(#{pressure.inspect}, __native_root_address(#{root.key.inspect})) != 0\n" : ""
         check_source = check ? "#{check}(__native_root_address(#{root.key.inspect}))\n" : ""
         <<~RUBY
           def __native_allocate_from_arena
             if __native_root_address(#{root.key.inspect}) == 0
               __native_root_allocate(#{root.key.inspect})
             end
-            address = __native_call(#{allocate.inspect}, __native_root_address(#{root.key.inspect}))
+          #{pressure_source}  address = __native_call(#{allocate.inspect}, __native_root_address(#{root.key.inspect}))
             #{check_source}raise "native arena allocation failed" if address == 0
             __native_word_set(#{word.inspect}, address)
           end
@@ -261,10 +289,114 @@ module Indus
 
       def arena_class?(name) = @arena_classes.key?(name)
 
+      def arena_gc_contract(name)
+        contract = @arena_classes[name]
+        contract if contract && contract[:mark] && contract[:sweep]
+      end
+
+      def arena_sweeps
+        seen = {}
+        @arena_classes.values.filter_map do |contract|
+          next unless contract[:sweep]
+          key = [contract[:root].slot, contract[:sweep].address]
+          next if seen[key]
+          seen[key] = true
+          { root: contract[:root], sweep: contract[:sweep] }
+        end
+      end
+
+      # Explicit non-owning inline scalar payload: native words live directly on
+      # the managed object with zero C heap allocation or finalization.
+      def inline_class(name, allocator:, stage_source:, helpers: {}, factories: {}, initializer_source: nil)
+        raise Error, "native registry is sealed" if @sealed
+        unless allocator.is_a?(Symbol) && allocator.to_s.start_with?("__native_allocate_")
+          raise Error, "inline native class needs a reserved allocator method Symbol"
+        end
+        unless stage_source.is_a?(String) && !stage_source.strip.empty?
+          raise Error, "inline native class needs an explicit allocator stage source String"
+        end
+        unless helpers.is_a?(Hash) && helpers.all? { |k, v| k.is_a?(Symbol) && k.to_s.start_with?("__native_") && v.is_a?(String) && !v.strip.empty? }
+          raise Error, "inline native helpers need reserved __native_* Symbol keys and exact source Strings"
+        end
+        unless factories.is_a?(Hash) && factories.all? { |k, v| k.is_a?(Symbol) && v.is_a?(String) && !v.strip.empty? }
+          raise Error, "inline native factories need Symbol keys and exact canonical source Strings"
+        end
+        unless initializer_source.nil? || (initializer_source.is_a?(String) && !initializer_source.strip.empty?)
+          raise Error, "inline native initializer_source must be a nonempty String or nil"
+        end
+        if helpers.any? && initializer_source.nil? && factories.empty?
+          raise Error, "inline native helpers require canonical initializer_source or factories"
+        end
+        unless @word_layouts.key?(name)
+          raise Error, "inline native class requires declared native words: #{name}"
+        end
+        imported_class(name, allocator: allocator)
+        @inline_classes[name] = {
+          allocator: allocator,
+          stage_source: stage_source.dup.freeze,
+          helpers: helpers.transform_values { _1.dup.freeze }.freeze,
+          factories: factories.transform_values { _1.dup.freeze }.freeze,
+          initializer_source: initializer_source&.dup&.freeze,
+        }.freeze
+      end
+
+      def inline_stage_source(name) = @inline_classes.fetch(name).fetch(:stage_source)
+      def inline_helpers(name) = @inline_classes.fetch(name).fetch(:helpers)
+      def inline_factories(name) = @inline_classes.fetch(name).fetch(:factories)
+      def inline_class?(name) = @inline_classes.key?(name)
+
+      def inline_sealed_helper?(owner, method_name)
+        contract = @inline_classes[owner]
+        return false unless contract
+        contract[:allocator] == method_name || contract[:helpers].key?(method_name)
+      end
+
+      def inline_helper_owner(method_name)
+        @inline_classes.each do |owner, contract|
+          return owner if contract[:allocator] == method_name || contract[:helpers].key?(method_name)
+        end
+        nil
+      end
+
+      def inline_helper_caller_allowed?(owner, func, defs_by_func, funcs, classes)
+        contract = @inline_classes[owner]
+        return false unless contract && func
+        definition = defs_by_func[func]
+        return false unless definition.is_a?(Prism::DefNode)
+        return false if func.shadowed || func.versions&.any? || func.primary
+
+        if func.name == :"#{owner}#initialize"
+          expected = contract[:initializer_source]
+          return false unless expected
+          return definition.location.slice.strip == expected.strip
+        end
+
+        str = func.name.to_s
+        return false unless str.include?(".")
+        caller_name, method_name = str.split(".", 2)
+        expected = contract[:factories][method_name.to_sym]
+        return false unless expected
+
+        klass = classes[caller_name.to_sym]
+        descends = false
+        while klass
+          if klass.name == owner
+            descends = true
+            break
+          end
+          klass = klass.superclass
+        end
+        return false unless descends
+
+        owner_func = funcs[:"#{owner}.#{method_name}"]
+        return false unless owner_func && definition.equal?(defs_by_func[owner_func])
+        definition.location.slice.strip == expected.strip
+      end
+
       # An explicit compiler adapter, never a CRuby extension initializer.
       def feature(name, path:)
         raise Error, "native registry is sealed" if @sealed
-        unless name.is_a?(String) && /\A(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.so\z/.match?(name)
+        unless name.is_a?(String) && /\A(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\/)*[A-Za-z0-9_-]+\.so\z/.match?(name)
           raise Error, "native feature needs an exact relative .so name"
         end
         raise Error, "duplicate native feature #{name}" if @features.key?(name)
@@ -277,7 +409,7 @@ module Indus
 
       def feature_alias(name, of:)
         raise Error, "native registry is sealed" if @sealed
-        unless name.is_a?(String) && /\A(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\z/.match?(name)
+        unless name.is_a?(String) && /\A(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\/)*[A-Za-z0-9_-]+\z/.match?(name)
           raise Error, "native feature alias needs an exact relative extensionless name"
         end
         raise Error, "duplicate native feature #{name}" if @features.key?(name)
@@ -291,17 +423,32 @@ module Indus
         @class_contracts.each_key do |name|
           raise Error, "native class was not declared: #{name}" unless classes[name]
         end
+        classes.each_value do |klass|
+          next unless klass.native_origin && inline_class?(klass.native_origin)
+          if funcs.any? { _1.name == :"#{klass.name}.allocate" }
+            raise Error, "native inline class allocate override is unsupported: #{klass.name}"
+          end
+          inline_helpers(klass.native_origin).each_key do |helper_name|
+            if klass.name != klass.native_origin && klass.methods.key?(helper_name)
+              raise Error, "native inline helper overridden in subclass: #{klass.name}##{helper_name}"
+            end
+            helper = klass.find_method(helper_name)
+            if !helper || helper.name != :"#{klass.native_origin}##{helper_name}" || helper.shadowed || helper.versions&.any?
+              raise Error, "native inline helper missing or mutated: #{klass.name}##{helper_name}"
+            end
+          end
+        end
         counts = Hash.new(0)
         funcs.each do |function|
           function.all.each do |instruction|
             next unless instruction.op == :onew && (klass = instruction.args[0]).native_origin
-            arena = arena_class?(klass.native_origin)
-            unless klass.native_allocator && instruction.native_allocated && (arena || function.name == :main && klass.name == klass.native_origin)
+            unbounded = arena_class?(klass.native_origin) || inline_class?(klass.native_origin)
+            unless klass.native_allocator && instruction.native_allocated && (unbounded || function.name == :main && klass.name == klass.native_origin)
               raise Error, "native allocation unavailable or lifetime unproved: #{klass.name}"
             end
             counts[klass.native_origin] += 1
-            raise Error, "native run-owned class has multiple allocation sites: #{klass.name}" if !arena && counts[klass.native_origin] > 1
-            pending = arena ? [] : instruction.block.succs.dup
+            raise Error, "native run-owned class has multiple allocation sites: #{klass.name}" if !unbounded && counts[klass.native_origin] > 1
+            pending = unbounded ? [] : instruction.block.succs.dup
             visited = []
             until pending.empty?
               block = pending.pop
@@ -359,7 +506,9 @@ module Indus
         @sealed = true
         @class_contracts.freeze
         @arena_classes.freeze
+        @inline_classes.freeze
         @reference_methods.freeze
+        @reference_own_methods.freeze
         @features.freeze
         @callbacks.freeze
         @word_layouts.freeze

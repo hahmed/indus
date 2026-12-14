@@ -21,6 +21,9 @@ with `Indus.compile(source, native: registry)`. Unlike the default path, these
 units depend on the libraries registered by the embedding application and cannot
 be emitted as standalone executables. See [the native boundary](docs/openssl-boundary.md).
 
+See [where Indus stands and what comes next](docs/status-and-next.md) for current
+capabilities, validation evidence and the Rails/Fizzy application frontier.
+
 Named after the Indus Valley: source, flow, execution.
 
 ## Try it

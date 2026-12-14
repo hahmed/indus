@@ -10,19 +10,25 @@ module NativeComponentAdapter
     methods: -1, public_methods: -1, private_methods: -1, protected_methods: -1, singleton_methods: -1,
   }.freeze
 
-  def self.source(root:, word:, api:, methods:, error_classes:)
+  def self.source(root:, word:, api:, methods:, error_classes:, owner_class: nil)
     raise "component API incomplete" unless (API_KEYS - api.keys).empty?
     raise "component keys must be identifiers" unless [root, word, *api.values].all? { _1.is_a?(Symbol) && /\A[a-zA-Z_]\w*\z/.match?(_1.to_s) }
     raise "component exception map empty" if error_classes.empty?
     raise "component exception class invalid" unless error_classes.all? { /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(_1) }
     raise "duplicate component methods" unless methods.map(&:name).uniq.size == methods.size
+    has_copy = methods.any? { _1.result == :copy }
+    if has_copy && !(owner_class.is_a?(Symbol) && /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(owner_class.to_s))
+      raise "component copy contract requires qualified owner_class Symbol"
+    end
     methods.each do |method|
       valid_name = /\A[a-zA-Z_]\w*[!?=]?\z/.match?(method.name.to_s) || %w[<< == !=].include?(method.name.to_s)
       raise "component method contract invalid" unless valid_name && method.slot.is_a?(Integer) && method.slot >= 0 &&
         (0..2).cover?(method.arity) && %i[public private protected].include?(method.visibility) &&
-        %i[self bytes unsupported].include?(method.result)
+        %i[self bytes copy unsupported].include?(method.result)
+      raise "component copy method must have arity 1" if method.result == :copy && method.arity != 1
     end
     invoke = api.fetch(:invoke)
+    clear_scratch = api[:clear_scratch]
     source = +<<~RUBY
       private
       def __native_component_copy_input(address, input)
@@ -60,8 +66,10 @@ module NativeComponentAdapter
       def __native_component_check(root)
         status = __native_call(#{api.fetch(:status).inspect}, root)
         return if status == 0
-        message = __native_component_c_string(__native_call(#{api.fetch(:error).inspect}, root))
-        raise "native component contract refused: " + message if status != 1
+        #{clear_scratch ? "begin\n        " : ""}message = __native_component_c_string(__native_call(#{api.fetch(:error).inspect}, root))
+        if status != 1
+          #{clear_scratch ? "__native_call(#{clear_scratch.inspect}, root)\n          " : ""}__native_fatal_refusal("native component contract refused: " + message)
+        end
         kind = __native_component_c_string(__native_call(#{api.fetch(:error_class).inspect}, root))
     RUBY
     error_classes.each_with_index do |klass, index|
@@ -83,13 +91,39 @@ module NativeComponentAdapter
           error.instance_variable_set(:@errors, errors)
         end
         raise error
-      end
+        #{clear_scratch ? "ensure\n          __native_call(#{clear_scratch.inspect}, root)\n        end\n" : ""}      end
     RUBY
+    if has_copy
+      source << <<~RUBY
+        public
+        def __native_component_state
+          __native_word_get(#{word.inspect})
+        end
+        def __native_component_copy_from(other)
+          initialize_copy(other)
+        end
+        def dup
+          copy = #{owner_class}.allocate
+          copy.__native_component_copy_from(self)
+          copy
+        end
+      RUBY
+    end
     methods.each do |method|
       arguments = method.arity.times.map { "arg#{_1}" }
       source << "#{method.visibility}\ndef #{method.name}(#{arguments.join(', ')})\n"
       if method.result == :unsupported
         source << "  __native_unavailable(#{'native component copy/frozen transport unproved'.dump})\nend\n"
+        next
+      end
+      if method.result == :copy
+        source << "  raise TypeError, #{"wrong argument type (expected #{owner_class})".dump} unless arg0.is_a?(#{owner_class})\n"
+        source << "  root = __native_root_address(#{root.inspect})\n  state = __native_word_get(#{word.inspect})\n"
+        source << "  other_state = arg0.__native_component_state\n"
+        source << "  value = __native_call(#{invoke.inspect}, root, #{method.slot}, state, 0, 0, 0, 0, other_state)\n"
+        source << "  __native_component_check(root)\n"
+        source << "  __native_call(#{clear_scratch.inspect}, root)\n" if clear_scratch
+        source << "  raise #{'native component self return violated'.dump} unless value == state\n  self\nend\n"
         next
       end
       arguments.each do |argument|
@@ -107,7 +141,10 @@ module NativeComponentAdapter
       values << "0" # Copy source is unadmitted; ordinary calls carry no other native object.
       source << "  value = __native_call(#{invoke.inspect}, #{values.join(', ')})\n  __native_component_check(root)\n"
       if method.result == :self
+        source << "  __native_call(#{clear_scratch.inspect}, root)\n" if clear_scratch
         source << "  raise #{'native component self return violated'.dump} unless value == state\n  self\n"
+      elsif clear_scratch
+        source << "  begin\n    __native_component_bytes(root, value)\n  ensure\n    __native_call(#{clear_scratch.inspect}, root)\n  end\n"
       else
         source << "  __native_component_bytes(root, value)\n"
       end
@@ -118,6 +155,7 @@ module NativeComponentAdapter
     end
     source << "public\n"
     UNMAPPED_OPERATIONS.each do |name, arity|
+      next if has_copy && name == :dup
       arguments = arity < 0 ? "*args" : arity.times.map { "arg#{_1}" }.join(', ')
       source << "def #{name}(#{arguments}); __native_unavailable(#{'native component VM reflection/frozen/copy state unmapped'.dump}); end\n"
     end
